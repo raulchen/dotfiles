@@ -9,6 +9,10 @@
           {
             "type": "command",
             "command": "~/dotfiles/libexec/agent-status busy"
+          },
+          {
+            "type": "command",
+            "command": "~/dotfiles/libexec/claude-retitle apply"
           }
         ]
       }
@@ -40,6 +44,10 @@
           {
             "type": "command",
             "command": "~/dotfiles/libexec/agent-status done"
+          },
+          {
+            "type": "command",
+            "command": "~/dotfiles/libexec/claude-retitle generate"
           }
         ]
       }

@@ -1,0 +1,144 @@
+#!/bin/bash
+# Implements the `git wt-rm` alias: bulk-delete worktrees and their branches.
+#
+# Usage: git wt-rm
+#
+# Lists the linked worktrees in fzf (multi-select with <tab>). The main
+# worktree and the one you are in are not offered. Dirty worktrees are marked
+# once their status is known: `git status` scans for untracked files, which
+# can take seconds per worktree in a large repo, so the list shows up at once
+# with pending marks and fzf reloads it when the parallel status checks finish.
+#
+# After confirmation, removes each selected worktree and deletes its branch
+# with `git branch -D`. Worktrees known to be dirty are removed with --force;
+# ones whose status was still pending are removed without it, so git refuses
+# if they turn out dirty. The deleted branch's SHA is printed so it can be
+# restored with `git branch <name> <sha>`.
+
+set -euo pipefail
+
+red=$'\e[31m' yellow=$'\e[33m' cyan=$'\e[36m' dim=$'\e[2m' reset=$'\e[0m'
+# Field separator. Not a tab: `read` collapses runs of whitespace separators,
+# which would shift fields after an empty one.
+sep=$'\x1f'
+
+# Prints one $sep-separated line per linked worktree: path, branch, dirty
+# (1, 0, or ? if unknown), display text. With --status, checks whether each
+# worktree is dirty; otherwise leaves it unknown.
+list_entries() {
+    local check_status=${1:-} current
+    current=$(git rev-parse --show-toplevel 2>/dev/null || true)
+
+    # Parse `git worktree list --porcelain`.
+    local paths=() branches=() locks=() missing=()
+    local first=1 path='' branch='' locked='' prunable='' line
+    while IFS= read -r line; do
+        case $line in
+            'worktree '*) path=${line#worktree } ;;
+            'branch '*) branch=${line#branch refs/heads/} ;;
+            locked*) locked=1 ;;
+            prunable*) prunable=1 ;;
+            '')
+                # The main worktree (or the bare repo) is always listed first.
+                if ((first)); then
+                    first=0
+                elif [[ -n $path && $path != "$current" ]]; then
+                    paths+=("$path")
+                    branches+=("$branch")
+                    locks+=("$locked")
+                    missing+=("$prunable")
+                fi
+                path='' branch='' locked='' prunable=''
+                ;;
+        esac
+    done < <(git worktree list --porcelain; echo)
+
+    local n=${#paths[@]} i tmp=''
+    if [[ -n $check_status ]] && ((n > 0)); then
+        tmp=$(mktemp -d)
+        for ((i = 0; i < n; i++)); do
+            [[ -n ${missing[i]} ]] && continue
+            git -C "${paths[i]}" status --porcelain >"$tmp/$i" 2>/dev/null &
+        done
+        wait
+    fi
+
+    local dirty marks label
+    for ((i = 0; i < n; i++)); do
+        dirty='?' marks=''
+        if [[ -n ${missing[i]} ]]; then
+            dirty=0
+            marks+="${red}[missing]${reset} "
+        elif [[ -n $tmp ]]; then
+            if [[ -s $tmp/$i ]]; then
+                dirty=1
+                marks+="${yellow}[dirty]${reset} "
+            else
+                dirty=0
+            fi
+        else
+            marks+="${dim}[…]${reset} "
+        fi
+        [[ -n ${locks[i]} ]] && marks+="${red}[locked]${reset} "
+        label=${branches[i]:-"${dim}(detached)${reset}"}
+        printf '%s\n' "${paths[i]}$sep${branches[i]}$sep$dirty$sep${cyan}${label}${reset}  ${marks}${dim}${paths[i]}${reset}"
+    done
+
+    [[ -n $tmp ]] && rm -rf "$tmp"
+    return 0
+}
+
+if [[ ${1:-} == --list-with-status ]]; then
+    list_entries --status
+    exit
+fi
+
+entries=$(list_entries)
+if [[ -z $entries ]]; then
+    echo "No linked worktrees to delete." >&2
+    exit 0
+fi
+
+preview='[ -d {1} ] || { echo "Directory is missing"; exit; }
+git -C {1} -c color.status=always status --short --branch
+echo
+git -C {1} log --color=always --oneline --decorate -15'
+
+# Once the initial list is loaded, reload it with status. reload-sync keeps
+# showing the initial list until the status checks finish, and --id-nth keeps
+# selections made in the meantime. Triggering on `load` rather than `start`
+# matters: a reload on `start` replaces stdin before fzf shows it. unbind(load)
+# stops the reload from retriggering itself.
+selected=$(fzf --multi --ansi <<<"$entries" \
+    --delimiter="$sep" --with-nth=4 --id-nth=1 \
+    --header='Select worktrees to delete (<tab> to mark)' \
+    --bind="load:reload-sync($(printf '%q' "$0") --list-with-status)+unbind(load)" \
+    --preview="$preview") || exit 0
+
+echo "Will delete:"
+while IFS=$sep read -r _ _ _ display; do
+    echo "  $display"
+done <<<"$selected"
+read -r -p "Delete these worktrees and branches? [y/N] " answer </dev/tty
+[[ $answer == [yY]* ]] || exit 1
+
+# Drop worktrees whose directories are gone, so their branches can be deleted.
+git worktree prune
+
+status=0
+while IFS=$sep read -r path branch dirty _; do
+    if [[ -d $path ]]; then
+        force=''
+        [[ $dirty == 1 ]] && force=--force
+        if ! git worktree remove $force "$path"; then
+            echo "${red}Failed to remove $path; keeping its branch${reset}" >&2
+            status=1
+            continue
+        fi
+        echo "Removed worktree $path"
+    fi
+    if [[ -n $branch ]]; then
+        git branch -D "$branch" || status=1
+    fi
+done <<<"$selected"
+exit $status

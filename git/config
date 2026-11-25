@@ -65,6 +65,8 @@
     swm = "!git switch $(git master-branch)"
     swl = "switch -"  -- switch to last branch
     wt = "worktree"
+    # Bulk-delete worktrees and their branches with fzf
+    wt-rm = "!~/dotfiles/libexec/git-wt-rm"
     # Convert repo to bare and checkout main branch as worktree
     to-bare = "!~/dotfiles/libexec/git-to-bare"
 [include]

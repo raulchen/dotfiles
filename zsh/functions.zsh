@@ -85,6 +85,23 @@ ts() {
     [ -n "$TMUX" ] && tmux switch-client -t "$s" || tmux attach -t "$s"
 }
 
+# Wrapper for bin/agent-sessions: cd this shell to the picked session's
+# directory, then run the picked command (e.g. resume) from it.
+agent-sessions() {
+    local tmp="$(mktemp -t "agent-sessions.XXXXXX")" ret
+    local -a action
+    AGENT_SESSIONS_ACTION_FILE="$tmp" command agent-sessions "$@"
+    ret=$?
+    action=("${(@0)$(<"$tmp")}")  # Directory, then the command's argv.
+    rm -f -- "$tmp"
+    (( ret == 0 )) && [[ -n "${action[1]}" ]] || return $ret
+    builtin cd -- "${action[1]}" || return
+    # The precmd hook renames the tmux window only at the next prompt, which
+    # comes after the command exits.
+    (( $+functions[tmux_update_window_name] )) && tmux_update_window_name
+    (( ${#action} > 1 )) && "${action[@]:1}"
+}
+
 if type yazi >/dev/null 2>&1 ; then
     #  Wrapper for yazi to cd into the directory output by yazi
     function yz() {

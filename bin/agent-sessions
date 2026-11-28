@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""Switch between recent coding-agent sessions with fzf, or list them.
+
+Supported agents: Claude Code and Codex. Each agent needs a way to list its
+sessions (*_sessions), a preview (*_preview), a resume command
+(resume_command), and a way to find its running processes (running_agents).
+
+In fzf, all actions but ctrl-y first cd to the session's directory:
+  enter   resume the session in nvim, in a sidekick terminal
+  ctrl-t  resume the session in this terminal
+  ctrl-o  only cd
+  ctrl-y  copy the session id
+
+A green ● marks sessions open in a running agent. On those, enter and ctrl-t
+switch to the tmux pane showing the agent instead of resuming a second copy:
+for an agent in a sidekick.nvim tmux session, the pane of the nvim attached to
+it, or if none is, a new nvim that attaches to it. Running agents come from
+~/.claude/sessions/<pid>.json for Claude Code, and for Codex from its
+processes: the id after `resume`, else the thread created in the process's
+directory when it started.
+
+A process can't change its shell's directory, so the zsh agent-sessions
+function in zsh/functions.zsh does the cd and runs the command: this script
+writes the directory and the command's argv, NUL-separated, to
+$AGENT_SESSIONS_ACTION_FILE. Without that file, the script runs the command in
+the directory itself, and ctrl-o prints the directory.
+
+The tmux binding prefix C-a (tmux/tmux.conf) runs the picker in a popup with
+--tmux-client. There, enter, ctrl-t and ctrl-o open a new tmux window in the
+session's directory and type the command into its shell, so the shell's prompt
+hook names the window and the shell remains after the command exits.
+
+Claude Code: one transcript per session under $CLAUDE_CONFIG_DIR/projects
+(default ~/.claude/projects). The title is the latest /rename title, else the
+latest AI title, else the first prompt.
+
+Codex: the threads table in $CODEX_HOME/state_*.sqlite (default ~/.codex),
+with prompts from thread_history_*.sqlite. Subagent, archived, and empty
+threads are skipped.
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime
+
+TAIL_BYTES = 1 << 20  # Titles are re-appended often, so the tail holds the latest.
+HEAD_LINES = 200
+
+
+@dataclass
+class Session:
+    agent: str
+    id: str
+    cwd: str
+    title: str
+    updated: float  # Unix seconds
+    path: str
+    pid: int = 0  # The running agent's pid, if the session is open.
+
+
+def one_line(text):
+    return " ".join((text or "").split())
+
+
+def message_text(message):
+    """Text parts of a Claude Code message, without tool calls and results."""
+    content = (message or {}).get("content")
+    if isinstance(content, list):
+        content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return content.strip() if isinstance(content, str) else ""
+
+
+def prompt_text(message):
+    """The prompt the user typed in a Claude Code user message, or ""."""
+    text = message_text(message)
+    # Show a slash command as typed.
+    match = re.search(r"<command-name>(.*?)</command-name>", text, re.S)
+    if match:
+        args = re.search(r"<command-args>(.*?)</command-args>", text, re.S)
+        return f"{match[1]} {args[1] if args else ''}".strip()
+    # Command output, injected context, and interruptions aren't typed prompts.
+    if text.startswith(("<local-command-", "<system-reminder>", "Caveat:", "[Request interrupted")):
+        return ""
+    return text
+
+
+def read_lines(path, tail, tail_bytes=TAIL_BYTES):
+    with open(path, "rb") as f:
+        if tail:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - tail_bytes))
+            if size > tail_bytes:
+                f.readline()  # Drop the partial first line.
+            for line in f:
+                yield line
+        else:
+            for i, line in enumerate(f):
+                if i >= HEAD_LINES:
+                    break
+                yield line
+
+
+def parse_claude(path):
+    custom = ai = cwd = ""
+    for line in read_lines(path, tail=True):
+        if b'"custom-title"' not in line and b'"ai-title"' not in line and b'"cwd"' not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        kind = entry.get("type")
+        if kind == "custom-title":
+            custom = entry.get("customTitle") or custom
+        elif kind == "ai-title":
+            ai = entry.get("aiTitle") or ai
+        elif kind in ("user", "assistant") and entry.get("cwd") and not entry.get("isSidechain"):
+            cwd = entry["cwd"]
+
+    first_prompt = ""
+    if not (custom or ai) or not cwd:
+        for line in read_lines(path, tail=False):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if entry.get("isSidechain") or entry.get("type") not in ("user", "assistant"):
+                continue
+            cwd = cwd or entry.get("cwd") or ""
+            if entry["type"] == "user" and not entry.get("isMeta") and not first_prompt:
+                first_prompt = prompt_text(entry.get("message"))
+            if cwd and first_prompt:
+                break
+
+    if not cwd:
+        return None  # No conversation, e.g., opened and quit without a prompt.
+    return one_line(custom or ai or first_prompt), cwd
+
+
+def claude_sessions(limit, cwd_filter):
+    root = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
+    files = []
+    for path in glob.glob(os.path.join(root, "*", "*.jsonl")):
+        try:
+            files.append((os.path.getmtime(path), path))
+        except OSError:
+            pass
+    files.sort(reverse=True)
+
+    sessions = []
+    for mtime, path in files:
+        if len(sessions) >= limit:
+            break
+        try:
+            parsed = parse_claude(path)
+        except OSError:
+            continue
+        if not parsed:
+            continue
+        title, cwd = parsed
+        if cwd_filter and cwd != cwd_filter:
+            continue
+        sid = os.path.splitext(os.path.basename(path))[0]
+        sessions.append(Session("claude", sid, cwd, title, mtime, path))
+    return sessions
+
+
+def latest_db(name):
+    """Return the newest-schema Codex database, e.g., state_5.sqlite, or None."""
+    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    dbs = glob.glob(os.path.join(home, f"{name}_*.sqlite"))
+    return max(dbs, key=os.path.getmtime, default=None)
+
+
+def codex_sessions(limit, cwd_filter):
+    db = latest_db("state")
+    if not db:
+        return []
+    query = """
+        SELECT id, cwd, COALESCE(NULLIF(name, ''), NULLIF(title, ''), preview, ''), updated_at, rollout_path
+        FROM threads
+        WHERE archived = 0
+          AND source NOT LIKE '{%'
+          AND (COALESCE(name, '') != '' OR COALESCE(preview, '') != '' OR COALESCE(title, '') != '')
+          AND (? IS NULL OR cwd = ?)
+        ORDER BY updated_at DESC
+        LIMIT ?
+    """
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+        rows = conn.execute(query, (cwd_filter, cwd_filter, limit)).fetchall()
+        conn.close()
+    except sqlite3.Error as e:
+        print(f"agent-sessions: can't read Codex threads: {e}", file=sys.stderr)
+        return []
+    return [Session("codex", sid, cwd or "", one_line(title), float(updated), path or "") for sid, cwd, title, updated, path in rows]
+
+
+# Running agents, from /proc (Linux only; elsewhere no session shows as open).
+
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def proc_stat(pid):
+    """Fields of /proc/<pid>/stat after the command name: [0] state, [1] ppid,
+    [4] tty, [19] start time in clock ticks since boot."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            stat = f.read()
+    except OSError:
+        return None
+    return stat[stat.rindex(")") + 2 :].split()
+
+
+def proc_read(pid, name):
+    try:
+        with open(f"/proc/{pid}/{name}", "rb") as f:
+            return [s.decode(errors="replace") for s in f.read().split(b"\0") if s]
+    except OSError:
+        return []
+
+
+def boot_time():
+    with open("/proc/stat") as f:
+        for line in f:
+            if line.startswith("btime "):
+                return int(line.split()[1])
+    return 0
+
+
+def codex_thread_for(pid, args, conn, btime):
+    """The thread a running Codex TUI has open."""
+    if "resume" in args:
+        i = args.index("resume")
+        if i + 1 < len(args) and UUID.fullmatch(args[i + 1]):
+            return args[i + 1]
+    # A new or forked session creates its thread when Codex starts.
+    try:
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+        started = btime + int(proc_stat(pid)[19]) / os.sysconf("SC_CLK_TCK")
+        row = conn.execute(
+            "SELECT id FROM threads WHERE cwd = ? AND source NOT LIKE '{%' AND ABS(created_at - ?) <= 10"
+            " ORDER BY ABS(created_at - ?) LIMIT 1",
+            (cwd, started, started),
+        ).fetchone()
+    except (OSError, TypeError, sqlite3.Error):
+        return None
+    return row[0] if row else None
+
+
+def running_agents():
+    """Map (agent, session id) to the pid of the agent that has it open."""
+    running = {}
+    # Claude Code writes a file per running process; skip files whose process
+    # has exited, including a reused pid with a different start time.
+    sessions_dir = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "sessions")
+    for path in glob.glob(os.path.join(sessions_dir, "*.json")):
+        try:
+            with open(path) as f:
+                info = json.load(f)
+            stat = proc_stat(int(info["pid"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if stat and info.get("sessionId") and stat[19] == str(info.get("procStart")):
+            running[("claude", info["sessionId"])] = int(info["pid"])
+
+    # Codex: interactive codex processes (with a terminal), not its daemon.
+    db = latest_db("state")
+    if not db or not os.path.isdir("/proc"):
+        return running
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return running
+    btime = boot_time()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        args = proc_read(entry, "cmdline")
+        if not args or os.path.basename(args[0]) != "codex" or "app-server" in args:
+            continue
+        stat = proc_stat(entry)
+        if not stat or stat[4] == "0":
+            continue
+        thread = codex_thread_for(entry, args, conn, btime)
+        if thread:
+            running[("codex", thread)] = int(entry)
+    conn.close()
+    return running
+
+
+# Jumping to a running agent in tmux.
+
+SIDEKICK_SESSION = re.compile(r"^[a-z_]+-[0-9a-f]+-")  # sidekick.nvim's tmux session names
+
+
+def tmux(socket, *args):
+    proc = subprocess.run(["tmux", "-S", socket, *args], capture_output=True, text=True)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def agent_pane(pid):
+    """Return (tmux socket, pane id, its session, the pane showing it).
+
+    The pane showing it is the agent's own pane, or for an agent in a
+    sidekick.nvim tmux session, the pane of the nvim attached to that session;
+    None if no nvim is attached. Returns None if the agent isn't in tmux.
+    """
+    env = dict(e.split("=", 1) for e in proc_read(pid, "environ") if "=" in e)
+    if not (env.get("TMUX") and env.get("TMUX_PANE")):
+        return None
+    socket, pane = env["TMUX"].split(",")[0], env["TMUX_PANE"]
+    listing = tmux(socket, "list-panes", "-a", "-F", "#{pane_pid}\t#{pane_id}\t#{session_name}")
+    if listing is None:
+        return None
+    panes = {}  # pane pid -> pane id
+    session = None
+    for line in listing.splitlines():
+        pane_pid, pane_id, name = line.split("\t", 2)
+        panes[int(pane_pid)] = pane_id
+        if pane_id == pane:
+            session = name
+    if session is None:
+        return None
+    if not SIDEKICK_SESSION.match(session):
+        return socket, pane, session, pane
+    # Find the pane whose process tree holds a client attached to the session.
+    for client in (tmux(socket, "list-clients", "-t", f"={session}", "-F", "#{client_pid}") or "").split():
+        p = int(client)
+        while p > 1:
+            if p in panes:
+                return socket, pane, session, panes[p]
+            stat = proc_stat(p)
+            p = int(stat[1]) if stat else 0
+    return socket, pane, session, None
+
+
+def age(seconds):
+    seconds = max(0, time.time() - seconds)
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{int(seconds // size)}{unit}"
+    return "now"
+
+
+def short_path(path):
+    home = os.path.expanduser("~")
+    if path == home or path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+def truncate(text, width):
+    return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+
+def format_rows(sessions, color, with_id):
+    dim, green, reset = ("\033[2m", "\033[32m", "\033[0m") if color else ("", "", "")
+    agent_color = {"claude": "\033[33m", "codex": "\033[36m"} if color else {}
+    cols = os.get_terminal_size().columns if sys.stdout.isatty() else 200
+    dirs = [truncate(short_path(s.cwd), 40) for s in sessions]
+    dir_width = max((len(d) for d in dirs), default=0)
+    id_width = 36 + 2 if with_id else 0
+    title_width = max(20, cols - (5 + 1 + 1 + 1 + 6 + 1 + dir_width + 2 + id_width))
+    rows = []
+    for s, d in zip(sessions, dirs):
+        title = truncate(s.title or "(untitled)", title_width)
+        row = (
+            f"{dim}{age(s.updated):>5}{reset} "
+            f"{green}{'●' if s.pid else ' '}{reset} "  # Open in a running agent.
+            f"{agent_color.get(s.agent, '')}{s.agent:<6}{reset} "
+            f"{d:<{dir_width}}  "
+        )
+        rows.append(row + (f"{title:<{title_width}}  {dim}{s.id}{reset}" if with_id else title))
+    return rows
+
+
+# Preview: a header, then the latest turns (a prompt and the agent's last
+# reply to it), newest first so the latest shows without scrolling.
+PREVIEW_TURNS = 3
+PREVIEW_MESSAGE_LINES = 3  # As displayed, after wrapping.
+PREVIEW_HEADER_LINES = 3
+
+
+def claude_preview(path):
+    """Return (branch, start time, turns) of a Claude Code transcript."""
+    started = None
+    for line in read_lines(path, tail=False):
+        try:
+            ts = json.loads(line).get("timestamp")
+        except ValueError:
+            continue
+        if ts:
+            started = datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+            break
+
+    # Big tool outputs can push older turns out of the tail; read more if so.
+    for tail_bytes in (TAIL_BYTES, 16 * TAIL_BYTES):
+        branch, turns = "", []
+        for line in read_lines(path, tail=True, tail_bytes=tail_bytes):
+            if b'"user"' not in line and b'"assistant"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            kind = entry.get("type")
+            if kind not in ("user", "assistant") or entry.get("isSidechain") or entry.get("isMeta"):
+                continue
+            branch = entry.get("gitBranch") or branch
+            if kind == "user":
+                text = prompt_text(entry.get("message"))
+                if text:
+                    turns.append([text, ""])
+            elif turns:
+                text = message_text(entry.get("message"))
+                if text:
+                    turns[-1][1] = text
+        if len(turns) >= PREVIEW_TURNS or os.path.getsize(path) <= tail_bytes:
+            break
+    return branch, started, turns[-PREVIEW_TURNS:]
+
+
+def codex_preview(sid):
+    """Return (branch, start time, turns) of a Codex thread."""
+    branch, started, turns = "", None, []
+    try:
+        with sqlite3.connect(f"file:{latest_db('state')}?mode=ro", uri=True, timeout=2) as conn:
+            row = conn.execute(
+                "SELECT git_branch, created_at, first_user_message FROM threads WHERE id = ?", (sid,)
+            ).fetchone()
+        branch, started, first = row or ("", None, "")
+        history = latest_db("thread_history")
+        if history:
+            with sqlite3.connect(f"file:{history}?mode=ro", uri=True, timeout=2) as conn:
+                prompts = conn.execute(
+                    "SELECT rollout_ordinal, item_json FROM thread_items"
+                    " WHERE thread_id = ? AND item_type = 'userMessage'"
+                    " ORDER BY rollout_ordinal DESC LIMIT ?",
+                    (sid, PREVIEW_TURNS),
+                ).fetchall()[::-1]
+                replies = conn.execute(
+                    "SELECT rollout_ordinal, item_json FROM thread_items"
+                    " WHERE thread_id = ? AND item_type = 'agentMessage' AND rollout_ordinal > ?"
+                    " ORDER BY rollout_ordinal",
+                    (sid, prompts[0][0] if prompts else 0),
+                ).fetchall()
+            for _, item in prompts:
+                parts = json.loads(item).get("content") or []
+                turns.append(["\n".join(p.get("text", "") for p in parts if p.get("type") == "text").strip(), ""])
+            # The reply to a prompt is the last agent message before the next prompt.
+            for ordinal, item in replies:
+                i = sum(1 for o, _ in prompts if o < ordinal) - 1
+                turns[i][1] = (json.loads(item).get("text") or "").strip() or turns[i][1]
+        if not turns and first:
+            turns = [[first.strip(), ""]]
+    except (sqlite3.Error, TypeError, ValueError):
+        pass
+    return branch or "", started, turns
+
+
+def ago(seconds):
+    elapsed = age(seconds)
+    return "just now" if elapsed == "now" else f"{elapsed} ago"
+
+
+def clip(text, width, indent=""):
+    """Wrap text to width, without blank lines, and keep at most PREVIEW_MESSAGE_LINES lines."""
+    lines = []
+    for line in text.splitlines():
+        lines += textwrap.wrap(line, width, initial_indent=indent, subsequent_indent=indent)
+    if len(lines) > PREVIEW_MESSAGE_LINES:
+        lines = lines[:PREVIEW_MESSAGE_LINES]
+        lines[-1] = lines[-1][: width - 1] + "…"
+    return lines
+
+
+def preview(agent, sid, path, cwd, updated, title):
+    branch, started, turns = claude_preview(path) if agent == "claude" else codex_preview(sid)
+    dim, bold, cyan, reset = "\033[2m", "\033[1m", "\033[36m", "\033[0m"
+    times = [f"active {ago(float(updated))}"]
+    if started:
+        times.insert(0, f"started {time.strftime('%b %d %H:%M', time.localtime(started))} ({ago(started)})")
+    # Keep in sync with PREVIEW_HEADER_LINES.
+    print(f"{bold}{title or '(untitled)'}{reset}")
+    print(f"{dim}{' · '.join(filter(None, [agent, short_path(cwd), branch]))}{reset}")
+    print(f"{dim}{' · '.join(times + [sid])}{reset}")
+    width = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 80)
+    for prompt, reply in reversed(turns):
+        # Indent the prompt, and put its "›" marker in the first line's indent.
+        lines = clip(prompt, width, indent="  ") or ["  "]
+        lines[0] = f"{cyan}›{reset}{bold}{lines[0][1:]}"
+        print("\n" + "\n".join(f"{bold}{line}{reset}" for line in lines))
+        if reply:
+            print("\n" + "\n".join(clip(reply, width)))
+    if not turns:
+        print("\n(no prompts)")
+
+
+def resume_command(agent, sid):
+    return ["claude", "--resume", sid] if agent == "claude" else ["codex", "resume", sid]
+
+
+def pick(sessions):
+    # Hidden fields for the actions and the preview; fzf shows and searches
+    # only the last. Titles have no tabs, since one_line() collapses whitespace.
+    lines = [
+        f"{s.agent}\t{s.id}\t{s.path}\t{s.cwd}\t{s.updated}\t{s.title}\t{row}"
+        for s, row in zip(sessions, format_rows(sessions, color=True, with_id=False))
+    ]
+    me = shlex.quote(os.path.realpath(__file__))
+    proc = subprocess.run(
+        [
+            "fzf", "--ansi", "--delimiter=\t", "--with-nth=7", "--tiebreak=index",
+            "--prompt=session> ",
+            "--header=enter: resume in nvim · ctrl-t: resume in shell · ctrl-o: cd · ctrl-y: copy id · ●: switch to it",
+            "--expect=ctrl-t,ctrl-o,ctrl-y",
+            "--preview", f"{me} --preview {{1}} {{2}} {{3}} {{4}} {{5}} {{6}}",
+            f"--preview-window=down,50%,wrap,~{PREVIEW_HEADER_LINES}",
+            # Already in a popup: don't open fzf in another one.
+            *(["--no-tmux"] if TMUX_CLIENT else []),
+        ],
+        input="\n".join(lines), stdout=subprocess.PIPE, text=True,
+    )
+    if proc.returncode != 0:
+        return 0 if proc.returncode in (1, 130) else proc.returncode  # No match or cancelled.
+    key, line = proc.stdout.rstrip("\n").split("\n", 1)
+    agent, sid, _, cwd = line.split("\t")[:4]
+
+    if key == "ctrl-y":
+        if shutil.which("yank"):
+            subprocess.run(["yank"], input=sid, text=True)
+        if TMUX_CLIENT:
+            tmux(our_tmux_socket(), "display-message", "-c", TMUX_CLIENT, f"Copied {sid}")
+        else:
+            print(sid)
+        return 0
+    if key != "ctrl-o":
+        # Resuming an open session would run two agents on one conversation.
+        pid = running_agents().get((agent, sid))
+        if pid:
+            return go_to_running(agent, pid, cwd)
+    if not os.path.isdir(cwd):
+        return error(f"{short_path(cwd)} no longer exists")
+    if key == "ctrl-o":
+        return run_in(cwd, [])
+    if key == "ctrl-t":
+        return run_in(cwd, resume_command(agent, sid))
+    args = ", ".join(json.dumps(a) for a in resume_command(agent, sid)[1:])
+    return run_in(cwd, ["nvim", f"+Sidekick cli start name={agent} args={{{args}}}"])
+
+
+def go_to_running(agent, pid, cwd):
+    """Switch to the tmux pane showing a running agent."""
+    found = agent_pane(pid)
+    if found:
+        socket, pane, session, shown = found
+        if shown is None:
+            # In a sidekick tmux session that no nvim shows: attach nvim to it.
+            return run_in(cwd, ["nvim", f'+Sidekick cli show filter={{name="{agent}",cwd=true,started=true}}'])
+        if our_tmux_socket() == socket:
+            client = ["-c", TMUX_CLIENT] if TMUX_CLIENT else []
+            tmux(socket, "switch-client", *client, "-t", shown, ";", "select-window", "-t", shown, ";",
+                 "select-pane", "-t", shown)
+            return 0
+        where = f"tmux pane {pane} (session {session})"
+    else:
+        where = f"pid {pid}"
+    return error(f"the session is already open in {where}")
+
+
+# Set by --tmux-client: the client of the tmux key binding that opened the
+# picker in a popup. Actions then open a new window, and messages go to the
+# client's status line, since the popup closes on exit.
+TMUX_CLIENT = None
+
+
+def our_tmux_socket():
+    return os.environ.get("TMUX", "").split(",")[0]
+
+
+def error(message):
+    if TMUX_CLIENT:
+        tmux(our_tmux_socket(), "display-message", "-c", TMUX_CLIENT, f"agent-sessions: {message}")
+    else:
+        print(f"agent-sessions: {message}", file=sys.stderr)
+    return 1
+
+
+def open_window(cwd, cmd):
+    """Open a tmux window in cwd and type cmd into its shell, which names the
+    window for cwd and remains after cmd exits."""
+    socket = our_tmux_socket()
+    session = (tmux(socket, "display-message", "-p", "-c", TMUX_CLIENT, "#{session_id}") or "").strip()
+    pane = (tmux(socket, "new-window", "-P", "-F", "#{pane_id}", "-c", cwd, "-t", f"{session}:") or "").strip()
+    if not pane:
+        return error(f"can't open a tmux window in {short_path(cwd)}")
+    if cmd:
+        tmux(socket, "send-keys", "-t", pane, "-l", shlex.join(cmd), ";", "send-keys", "-t", pane, "Enter")
+    return 0
+
+
+def run_in(cwd, cmd):
+    """Run cmd in cwd; with an empty cmd, only cd there."""
+    if TMUX_CLIENT:
+        return open_window(cwd, cmd)
+    action_file = os.environ.get("AGENT_SESSIONS_ACTION_FILE")
+    if action_file:
+        with open(action_file, "w") as f:
+            f.write("\0".join([cwd] + cmd))
+    elif not cmd:
+        print(cwd)
+    else:
+        os.chdir(cwd)
+        os.execvp(cmd[0], cmd)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Switch between recent coding-agent sessions (Claude Code, Codex) with fzf,"
+        " or list them, newest first.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="● marks sessions open in a running agent.\n\n"
+        "In fzf, all actions but ctrl-y first cd to the session's directory:\n"
+        "  enter   resume in nvim, in a sidekick terminal\n"
+        "  ctrl-t  resume in this terminal\n"
+        "  ctrl-o  only cd\n"
+        "  ctrl-y  copy the session id\n"
+        "On an open session, enter and ctrl-t switch to its tmux pane instead.\n"
+        "Changing the shell's directory needs the zsh agent-sessions function.\n\n"
+        "With --tmux-client, as from the tmux binding prefix C-a, enter, ctrl-t and ctrl-o\n"
+        "open a new tmux window instead.",
+    )
+    parser.add_argument("-n", "--limit", type=int, default=25, help="number of sessions to show (default: 25)")
+    parser.add_argument("-a", "--agent", choices=("claude", "codex"), help="show only this agent's sessions")
+    parser.add_argument("-H", "--here", action="store_true", help="show only sessions started in the current directory")
+    parser.add_argument("-l", "--list", action="store_true", help="print a table instead of opening fzf")
+    parser.add_argument("--json", action="store_true", help="print JSON lines instead of opening fzf")
+    parser.add_argument(
+        "--tmux-client", metavar="CLIENT",
+        help="run from a tmux popup for this client: open sessions in new tmux windows",
+    )
+    parser.add_argument(
+        "--preview", nargs=6, metavar=("AGENT", "ID", "PATH", "CWD", "UPDATED", "TITLE"), help=argparse.SUPPRESS
+    )
+    args = parser.parse_args()
+
+    if args.preview:
+        preview(*args.preview)
+        return 0
+    global TMUX_CLIENT
+    TMUX_CLIENT = args.tmux_client
+
+    cwd_filter = os.path.realpath(os.getcwd()) if args.here else None
+    sessions = []
+    if args.agent in (None, "claude"):
+        sessions += claude_sessions(args.limit, cwd_filter)
+    if args.agent in (None, "codex"):
+        sessions += codex_sessions(args.limit, cwd_filter)
+    sessions.sort(key=lambda s: s.updated, reverse=True)
+    sessions = sessions[: args.limit]
+    running = running_agents()
+    for s in sessions:
+        s.pid = running.get((s.agent, s.id), 0)
+
+    if args.json:
+        for s in sessions:
+            print(json.dumps(asdict(s), ensure_ascii=False))
+    elif args.list or not (sys.stdin.isatty() and sys.stdout.isatty() and shutil.which("fzf")):
+        color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+        for row in format_rows(sessions, color, with_id=True):
+            print(row)
+    elif sessions:
+        return pick(sessions)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        status = main()
+        sys.stdout.flush()
+        sys.exit(status)
+    except BrokenPipeError:
+        # Silence the flush at exit when piped into e.g. head.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())

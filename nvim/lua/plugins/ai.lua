@@ -68,6 +68,7 @@ end
 local sidekick = {
   -- Fork of folke/sidekick.nvim with local changes; merge upstream by hand.
   "raulchen/sidekick.nvim",
+  cmd = "Sidekick", -- e.g. `nvim +"Sidekick cli start ..."` from bin/agent-sessions
   init = function()
     vim.api.nvim_create_autocmd("User", { pattern = "LazyUpdate", callback = check_sidekick_upstream })
   end,

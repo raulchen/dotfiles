@@ -72,6 +72,9 @@ local sidekick = {
           buffers = { "<c-]><c-b>", "buffers", mode = "nt", desc = "open buffer picker" },
           files = { "<c-]><c-f>", "files", mode = "nt", desc = "open file picker" },
           prompt = { "<c-]><c-p>", "prompt", mode = "nt", desc = "insert prompt or context" },
+          next_session = { "<c-]>]", "next_session", mode = "nt", desc = "next session in cwd" },
+          prev_session = { "<c-]>[", "prev_session", mode = "nt", desc = "previous session in cwd" },
+          select = { "<c-]><c-s>", "select", mode = "nt", desc = "select or start a session" },
           hide_ctrl_q = false, -- Disable hiding the terminal with Ctrl-Q in normal mode.
           hide_ctrl_z = false, -- Disable moving focus away from the terminal with Ctrl-Z.
           stopinsert = false, -- Disable entering terminal-normal mode with Ctrl-Q.
@@ -102,25 +105,6 @@ local sidekick = {
         enabled = true,
       },
       tools = {
-        zsh = {
-          -- A bare shell, opened manually when a second CLI is needed in a dir
-          -- that already has a managed session (sidekick allows one per tool+dir).
-          --
-          -- cmd: `exec -a` starts a normal interactive zsh, but names it
-          -- "zsh-sidekick" in `ps`. Keep the "zsh" prefix: with any other argv0,
-          -- zsh starts in sh emulation and skips .zshrc.
-          --
-          -- is_proc: how sidekick re-finds this pane after nvim restarts. Without
-          -- it the pane matches whatever AI tool runs inside (e.g. claude), whose
-          -- sid won't equal the tmux session name (zsh-<hash>-<dir>), so sidekick
-          -- flags the session "external" and never opens a window.
-          --
-          -- Match argv0 rather than a marker env var: sidekick runs is_proc on
-          -- every process in every tmux pane, and reading a process env forks
-          -- `ps` each time, while argv is already in its process snapshot.
-          cmd = { "zsh", "-c", "exec -a zsh-sidekick zsh" },
-          is_proc = "^zsh-sidekick$",
-        },
         claude = {
           cmd = { "claude", "--allow-dangerously-skip-permissions" },
         },

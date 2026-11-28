@@ -42,7 +42,8 @@ end
 local transcript = require("util.agent_transcript")
 
 local sidekick = {
-  "folke/sidekick.nvim",
+  -- Fork of folke/sidekick.nvim with local changes; merge upstream by hand.
+  "raulchen/sidekick.nvim",
   opts = {
     nes = {
       enabled = false,
@@ -51,6 +52,7 @@ local sidekick = {
       },
     },
     cli = {
+      absolute_paths = true,
       win = {
         layout = "bottom",
         float = {
@@ -223,117 +225,6 @@ local sidekick = {
   },
   config = function(_, opts)
     require("sidekick").setup(opts)
-
-    -- Prefix tmux session names with the cwd basename for readability.
-    -- The hash is kept so distinct dirs sharing a basename don't collide,
-    -- and the override stays deterministic so re-attach matching still works.
-    --
-    -- PLUGIN-PATCH(sidekick.nvim): overrides internal Session.sid.
-    local Session = require("sidekick.cli.session")
-    local orig_sid = Session.sid
-    function Session.sid(o)
-      -- orig_sid returns "<tool> <hash>"; reshape to "<tool>-<hash>-<dir>".
-      -- tmux disallows "." and ":" in session names.
-      local sid = orig_sid(o):gsub(" ", "-")
-      local dir = vim.fn.fnamemodify(Session.cwd(o), ":t"):gsub("[.:]", "_")
-      return ("%s-%s"):format(sid, dir)
-    end
-
-    -- Send absolute paths in every location context ({file}, {line}, {this},
-    -- {position}, {buffers}, diagnostics, quickfix, ...).
-    --
-    -- They all go through Loc.get, which makes the path relative to ctx.cwd.
-    -- Setting cwd to the file itself makes relpath return ".", which Loc.get
-    -- treats as "keep the name as is".
-    --
-    -- PLUGIN-PATCH(sidekick.nvim): overrides internal Loc.get. Drop once
-    -- folke/sidekick.nvim#293 (cli.absolute_paths option) is merged.
-    local Loc = require("sidekick.cli.context.location")
-    local orig_loc_get = Loc.get
-    function Loc.get(ctx, loc_opts)
-      local name = ctx.name or (ctx.buf and vim.api.nvim_buf_get_name(ctx.buf))
-      if name and name ~= "" then
-        name = vim.fs.normalize(vim.fn.fnamemodify(name, ":p"))
-        ctx = vim.tbl_extend("force", ctx, { name = name, cwd = name })
-      end
-      return orig_loc_get(ctx, loc_opts)
-    end
-
-    -- Refocus the CLI window in the mode it was left in, and in normal mode
-    -- also at the same scrollback position.
-    --
-    -- Normal mode shows a scrollback snapshot buffer, which sidekick wipes
-    -- on hide and rebuilds (scrolled to the bottom) on the next open. Hide
-    -- now keeps that buffer and its view, and focus puts both back.
-    -- Terminal:focus() always enters terminal mode; :stopinsert cancels that.
-    --
-    -- PLUGIN-PATCH(sidekick.nvim): overrides internal Terminal:hide and
-    -- Terminal:focus.
-    local Terminal = require("sidekick.cli.terminal")
-
-    local orig_hide = Terminal.hide
-    function Terminal:hide()
-      local sb = self.scrollback
-      -- close() also calls hide(), after setting self.closed: don't keep
-      -- anything for a terminal that is going away.
-      if sb and sb:is_open() and not self.closed then
-        vim.bo[sb.buf].bufhidden = "hide"
-        self.kept_scrollback = {
-          buf = sb.buf,
-          view = vim.api.nvim_win_call(self.win, vim.fn.winsaveview),
-        }
-      end
-      return orig_hide(self)
-    end
-
-    local orig_focus = Terminal.focus
-    function Terminal:focus()
-      local normal_mode = self.normal_mode
-      local kept = self.kept_scrollback
-      self.kept_scrollback = nil
-      orig_focus(self)
-
-      local restore = kept and vim.api.nvim_buf_is_valid(kept.buf)
-      if normal_mode and self:is_focused() then
-        vim.cmd.stopinsert()
-        self.normal_mode = true
-        if restore then
-          vim.api.nvim_win_set_buf(self.win, kept.buf)
-          vim.fn.winrestview(kept.view)
-          vim.bo[kept.buf].bufhidden = "wipe"
-          return self
-        end
-      end
-      if restore then
-        -- Not going back to normal mode: drop the kept snapshot. Deleting it
-        -- fires TermClose, which sets scrollback.term_buf; clear that, or the
-        -- scrollback's WinEnter check would force terminal mode later.
-        vim.api.nvim_buf_delete(kept.buf, { force = true })
-        if self.scrollback then
-          self.scrollback.term_buf = nil
-        end
-      end
-      return self
-    end
-
-    -- Sidekick renders normal mode in a temporary scrollback terminal. Copy
-    -- the live terminal's title when that buffer opens.
-    --
-    -- PLUGIN-PATCH(sidekick.nvim): drop once the scrollback terminal keeps
-    -- the live terminal's title.
-    local title_group = vim.api.nvim_create_augroup("SidekickTerminalTitle", { clear = true })
-    vim.api.nvim_create_autocmd("TermOpen", {
-      group = title_group,
-      callback = function(event)
-        local win = vim.fn.bufwinid(event.buf)
-        local session_id = win ~= -1 and vim.w[win].sidekick_session_id
-        local terminal = session_id and require("sidekick.cli.terminal").get(session_id)
-        if terminal and terminal.scrollback and terminal.scrollback.buf == event.buf
-            and vim.api.nvim_buf_is_valid(terminal.buf) then
-          vim.b[event.buf].term_title = vim.b[terminal.buf].term_title
-        end
-      end,
-    })
 
     Snacks.toggle({
       name = "Sidekick NES",

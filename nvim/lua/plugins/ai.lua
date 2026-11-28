@@ -41,9 +41,36 @@ end
 
 local transcript = require("util.agent_transcript")
 
+-- Lazy only updates the sidekick fork from origin: fetch upstream into
+-- upstream/main and report commits the fork doesn't have. Fetch by URL, so
+-- this works without an "upstream" remote in the clone.
+local function check_sidekick_upstream()
+  local dir = require("lazy.core.config").plugins["sidekick.nvim"].dir
+  local fetch = { "git", "-C", dir, "fetch", "-q", "https://github.com/folke/sidekick.nvim.git",
+    "+main:refs/remotes/upstream/main" }
+  vim.system(fetch, {}, function(res)
+    if res.code ~= 0 then
+      return
+    end
+    local count = { "git", "-C", dir, "rev-list", "--count", "HEAD..upstream/main" }
+    vim.system(count, { text = true }, function(out)
+      local n = tonumber(vim.trim(out.stdout or "")) or 0
+      if n > 0 then
+        vim.schedule(function()
+          vim.notify(("%d new upstream commit(s) to merge into the fork:\ngit -C %s merge upstream/main")
+            :format(n, dir), vim.log.levels.WARN, { title = "sidekick.nvim" })
+        end)
+      end
+    end)
+  end)
+end
+
 local sidekick = {
   -- Fork of folke/sidekick.nvim with local changes; merge upstream by hand.
   "raulchen/sidekick.nvim",
+  init = function()
+    vim.api.nvim_create_autocmd("User", { pattern = "LazyUpdate", callback = check_sidekick_upstream })
+  end,
   opts = {
     nes = {
       enabled = false,

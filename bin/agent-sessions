@@ -14,10 +14,10 @@ In fzf, all actions but ctrl-y first cd to the session's directory:
 A green ● marks sessions open in a running agent. On those, enter and ctrl-t
 switch to the tmux pane showing the agent instead of resuming a second copy:
 for an agent in a sidekick.nvim tmux session, the pane of the nvim attached to
-it, or if none is, a new nvim that attaches to it. Running agents come from
-~/.claude/sessions/<pid>.json for Claude Code, and for Codex from its
-processes: the id after `resume`, else the thread created in the process's
-directory when it started.
+it, or if none is, a new tmux window with an nvim that attaches to it. Running
+agents come from ~/.claude/sessions/<pid>.json for Claude Code, and for Codex
+from its processes: the id after `resume`, else the thread created in the
+process's directory when it started.
 
 A process can't change its shell's directory, so the zsh agent-sessions
 function in zsh/functions.zsh does the cd and runs the command: this script
@@ -311,7 +311,7 @@ def tmux(socket, *args):
 
 
 def agent_pane(pid):
-    """Return (tmux socket, pane id, its session, the pane showing it).
+    """Return (tmux socket, pane id, pane pid, its session, the pane showing it).
 
     The pane showing it is the agent's own pane, or for an agent in a
     sidekick.nvim tmux session, the pane of the nvim attached to that session;
@@ -325,25 +325,25 @@ def agent_pane(pid):
     if listing is None:
         return None
     panes = {}  # pane pid -> pane id
-    session = None
+    session = pane_pid = None
     for line in listing.splitlines():
-        pane_pid, pane_id, name = line.split("\t", 2)
-        panes[int(pane_pid)] = pane_id
+        ppid, pane_id, name = line.split("\t", 2)
+        panes[int(ppid)] = pane_id
         if pane_id == pane:
-            session = name
+            session, pane_pid = name, int(ppid)
     if session is None:
         return None
     if not SIDEKICK_SESSION.match(session):
-        return socket, pane, session, pane
+        return socket, pane, pane_pid, session, pane
     # Find the pane whose process tree holds a client attached to the session.
     for client in (tmux(socket, "list-clients", "-t", f"={session}", "-F", "#{client_pid}") or "").split():
         p = int(client)
         while p > 1:
             if p in panes:
-                return socket, pane, session, panes[p]
+                return socket, pane, pane_pid, session, panes[p]
             stat = proc_stat(p)
             p = int(stat[1]) if stat else 0
-    return socket, pane, session, None
+    return socket, pane, pane_pid, session, None
 
 
 def age(seconds):
@@ -565,11 +565,12 @@ def go_to_running(agent, pid, cwd):
     """Switch to the tmux pane showing a running agent."""
     found = agent_pane(pid)
     if found:
-        socket, pane, session, shown = found
-        if shown is None:
-            # In a sidekick tmux session that no nvim shows: attach nvim to it.
-            return run_in(cwd, ["nvim", f'+Sidekick cli show filter={{name="{agent}",cwd=true,started=true}}'])
-        if our_tmux_socket() == socket:
+        socket, pane, pane_pid, session, shown = found
+        if shown is None and our_tmux_socket() == socket:
+            # In a sidekick tmux session that no nvim shows: attach nvim to it
+            # in a new window. sidekick ids sessions it finds in tmux by pane pid.
+            return open_window(cwd, ["nvim", f'+Sidekick cli show filter={{session="tmux {pane_pid}"}}'])
+        if shown and our_tmux_socket() == socket:
             client = ["-c", TMUX_CLIENT] if TMUX_CLIENT else []
             tmux(socket, "switch-client", *client, "-t", shown, ";", "select-window", "-t", shown, ";",
                  "select-pane", "-t", shown)
@@ -602,7 +603,8 @@ def open_window(cwd, cmd):
     """Open a tmux window in cwd and type cmd into its shell, which names the
     window for cwd and remains after cmd exits."""
     socket = our_tmux_socket()
-    session = (tmux(socket, "display-message", "-p", "-c", TMUX_CLIENT, "#{session_id}") or "").strip()
+    client = ["-c", TMUX_CLIENT] if TMUX_CLIENT else []
+    session = (tmux(socket, "display-message", "-p", *client, "#{session_id}") or "").strip()
     pane = (tmux(socket, "new-window", "-P", "-F", "#{pane_id}", "-c", cwd, "-t", f"{session}:") or "").strip()
     if not pane:
         return error(f"can't open a tmux window in {short_path(cwd)}")

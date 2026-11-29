@@ -18,9 +18,10 @@ cd "$PANE_PATH" || exit 1
 PANE_ID="$TMUX_PANE"
 
 # Run FZF_DEFAULT_COMMAND and pipe to fzf
-# Let fzf read FZF_CTRL_T_OPTS via FZF_DEFAULT_OPTS environment variable
+# Let fzf read FZF_CTRL_T_OPTS via FZF_DEFAULT_OPTS environment variable.
+# --tmux is required: this runs from a run-shell binding without a tty.
 selected=$(eval "$FZF_DEFAULT_COMMAND" | \
-    FZF_DEFAULT_OPTS="${FZF_DEFAULT_OPTS-} ${FZF_CTRL_T_OPTS-}" fzf)
+    FZF_DEFAULT_OPTS="${FZF_DEFAULT_OPTS-} ${FZF_CTRL_T_OPTS-}" fzf --tmux=center,90%,90%)
 
 # If files were selected, insert them into the current pane
 if [ -n "$selected" ]; then

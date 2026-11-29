@@ -104,9 +104,9 @@ case "$mode" in
     ;;
 esac
 
-# Popup geometry, --reverse, --preview-window and the common key binds come
-# from FZF_DEFAULT_OPTS (which sets --tmux, so this runs from a run-shell
-# binding without a tty); only switcher-specific options are passed here.
+# --reverse, --preview-window and the common key binds come from
+# FZF_DEFAULT_OPTS; only the popup and switcher-specific options are passed
+# here. --tmux is required: this runs from a run-shell binding without a tty.
 #   Tab    -> re-exec in the other mode.
 #   ctrl-x -> kill highlighted target, then reload (session mode guards self).
 #   ctrl-r -> rename highlighted target, then reload.
@@ -116,7 +116,8 @@ esac
 # it, and typing filters normally with no cursor-position binds to fight.
 selected="$(
   emit_rows "$mode" \
-  | fzf --ansi \
+  | fzf --tmux=center,90%,90% \
+        --ansi \
         --delimiter='\t' \
         --with-nth=2 \
         --bind="tab:become($0 $other)" \

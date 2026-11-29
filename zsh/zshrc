@@ -143,8 +143,6 @@ if type fzf >/dev/null 2>&1 ; then
     zstyle ':completion:*' menu no
     # switch group using `<` and `>`
     zstyle ':fzf-tab:*' switch-group '<' '>'
-    # Use tmux popup window
-    zstyle ':fzf-tab:*' fzf-command ftb-tmux-popup
 fi
 
 # === fzf settings ===
@@ -181,7 +179,10 @@ if type fzf >/dev/null 2>&1 ; then
     ctrl-/:toggle-preview
     "
     FZF_DEFAULT_BIND="${FZF_DEFAULT_BIND//$'\n'    /}"
-    export FZF_DEFAULT_OPTS="--tmux=center,90%,90% --reverse --cycle --preview-window '$FZF_PREVIEW_WINDOW' --bind '$FZF_DEFAULT_BIND'"
+    # Fullscreen in the pane rather than --tmux popups: popups don't work on
+    # control-mode clients (tmux -CC), and a slow popup belongs to the client,
+    # so it can show up over another window after you've switched away.
+    export FZF_DEFAULT_OPTS="--reverse --cycle --preview-window '$FZF_PREVIEW_WINDOW' --bind '$FZF_DEFAULT_BIND'"
     FZF_CTRL_T_OPTS="
     --multi
     --preview '[ -f {} ] && $FZF_FILE_PREVIEW_CMD || [ -d {} ] && $FZF_DIR_PREVIEW_CMD'"
@@ -194,21 +195,6 @@ if type fzf >/dev/null 2>&1 ; then
     --header 'CTRL-Y to copy command; CTRL-/ to preview full command'"
     FZF_CTRL_R_OPTS="${FZF_CTRL_R_OPTS//$'\n'    / }"
     export FZF_CTRL_R_OPTS
-
-    # tmux can't draw popups on control-mode clients (tmux -CC, e.g. mobile
-    # apps). Run this after switching clients to make fzf and fzf-tab inline
-    # on a control-mode client and use popups otherwise, in the current shell.
-    function fzf-set-popup() {
-        FZF_DEFAULT_OPTS=${FZF_DEFAULT_OPTS% --no-tmux}
-        if [[ $(tmux display -p '#{client_control_mode}' 2>/dev/null) == 1 ]]; then
-            FZF_DEFAULT_OPTS+=" --no-tmux"
-            zstyle ':fzf-tab:*' fzf-command fzf
-            echo "fzf: inline"
-        else
-            zstyle ':fzf-tab:*' fzf-command ftb-tmux-popup
-            echo "fzf: tmux popup"
-        fi
-    }
 
     function _zshrc_init_fzf() {
         eval "$(fzf --zsh)"

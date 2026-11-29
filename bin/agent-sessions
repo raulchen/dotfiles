@@ -27,10 +27,11 @@ writes the directory and the command's argv, NUL-separated, to
 $AGENT_SESSIONS_ACTION_FILE. Without that file, the script runs the command in
 the directory itself, and ctrl-o prints the directory.
 
-The tmux binding prefix C-a (tmux/tmux.conf) runs the picker in a popup with
---tmux-client. There, enter, ctrl-t and ctrl-o open a new tmux window in the
-session's directory and type the command into its shell, so the shell's prompt
-hook names the window and the shell remains after the command exits.
+The tmux binding prefix C-a (tmux/tmux.conf) runs the picker with
+--tmux-client, which runs fzf with --tmux. There, enter, ctrl-t and ctrl-o open
+a new tmux window in the session's directory and type the command into its
+shell, so the shell's prompt hook names the window and the shell remains after
+the command exits.
 
 Claude Code: one transcript per session under $CLAUDE_CONFIG_DIR/projects
 (default ~/.claude/projects). The title is the latest /rename title, else the
@@ -552,8 +553,8 @@ def pick(sessions):
             "--expect=ctrl-t,ctrl-o,ctrl-y",
             "--preview", f"{me} --preview {{1}} {{2}} {{3}} {{4}} {{5}} {{6}}",
             f"--preview-window=down,50%,wrap,~{PREVIEW_HEADER_LINES}",
-            # Already in a popup: don't open fzf in another one.
-            *(["--no-tmux"] if TMUX_CLIENT else []),
+            # From the tmux binding there's no tty.
+            *(["--tmux=center,90%,90%"] if TMUX_CLIENT else []),
         ],
         input="\n".join(lines), stdout=subprocess.PIPE, text=True,
     )
@@ -607,8 +608,8 @@ def go_to_running(agent, pid, cwd):
 
 
 # Set by --tmux-client: the client of the tmux key binding that opened the
-# picker in a popup. Actions then open a new window, and messages go to the
-# client's status line, since the popup closes on exit.
+# picker, which runs fzf with --tmux. Actions then open a new window, and
+# messages go to the client's status line, since fzf's window closes on exit.
 TMUX_CLIENT = None
 
 
@@ -679,7 +680,8 @@ def main():
     parser.add_argument("--json", action="store_true", help="print JSON lines instead of opening fzf")
     parser.add_argument(
         "--tmux-client", metavar="CLIENT",
-        help="run from a tmux popup for this client: open sessions in new tmux windows",
+        help="run from a tmux key binding for this client: run fzf with --tmux,"
+        " and open sessions in new tmux windows",
     )
     parser.add_argument(
         "--preview", nargs=6, metavar=("AGENT", "ID", "PATH", "CWD", "UPDATED", "TITLE"), help=argparse.SUPPRESS
@@ -708,7 +710,9 @@ def main():
     if args.json:
         for s in sessions:
             print(json.dumps(asdict(s), ensure_ascii=False))
-    elif args.list or not (sys.stdin.isatty() and sys.stdout.isatty() and shutil.which("fzf")):
+    elif args.list or not (
+        (TMUX_CLIENT or (sys.stdin.isatty() and sys.stdout.isatty())) and shutil.which("fzf")
+    ):
         color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
         for row in format_rows(sessions, color, with_id=True):
             print(row)

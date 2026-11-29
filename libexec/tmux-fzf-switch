@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# fzf-based tmux switcher, in two modes (replaces the built-in choose-tree):
+# fzf-based tmux switcher, in two modes (an alternative to choose-tree):
 #
-#   session  - pick from all sessions and switch the client to it (prefix+s).
-#   window   - pick from windows in the current session and select it (prefix+w).
+#   session  - pick from all sessions and switch the client to it (prefix+C-s).
+#   window   - pick from windows in the current session and select it (prefix+C-w).
 #
 # In-switcher key binds:
 #   Tab     - toggle between session and window mode (re-execs this script).

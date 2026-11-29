@@ -11,10 +11,12 @@ In fzf, all actions but ctrl-y first cd to the session's directory:
   ctrl-o  only cd
   ctrl-y  copy the session id
 
-A green ● marks sessions open in a running agent. On those, enter and ctrl-t
-switch to the tmux pane showing the agent instead of resuming a second copy:
-for an agent in a sidekick.nvim tmux session, the pane of the nvim attached to
-it, or if none is, a new tmux window with an nvim that attaches to it. Running
+A green ● marks sessions open in a running agent, and ○ those open in a
+sidekick.nvim tmux session that no nvim shows. On those, enter and ctrl-t go
+to the agent instead of resuming a second copy: ● switches to the tmux pane
+showing it (for an agent in a sidekick.nvim tmux session, the pane of the nvim
+attached to it), and ○ opens a new tmux window with an nvim that attaches to
+it. Running
 agents come from ~/.claude/sessions/<pid>.json for Claude Code, and for Codex
 from its processes: the id after `resume`, else the thread created in the
 process's directory when it started.
@@ -40,6 +42,7 @@ threads are skipped.
 """
 
 import argparse
+import functools
 import glob
 import json
 import os
@@ -67,6 +70,7 @@ class Session:
     updated: float  # Unix seconds
     path: str
     pid: int = 0  # The running agent's pid, if the session is open.
+    hidden: bool = False  # Open in a sidekick.nvim tmux session that no nvim shows.
 
 
 def one_line(text):
@@ -310,6 +314,27 @@ def tmux(socket, *args):
     return proc.stdout if proc.returncode == 0 else None
 
 
+@functools.lru_cache(maxsize=None)
+def tmux_state(socket):
+    """Return (panes, clients) of a tmux server, or None if it isn't running.
+
+    panes maps pane id to (pane pid, session name); clients maps session name
+    to the pids of clients attached to it. Cached: call
+    tmux_state.cache_clear() to read it again.
+    """
+    listing = tmux(socket, "list-panes", "-a", "-F", "#{pane_pid}\t#{pane_id}\t#{session_name}")
+    if listing is None:
+        return None
+    panes, clients = {}, {}
+    for line in listing.splitlines():
+        pane_pid, pane_id, session = line.split("\t", 2)
+        panes[pane_id] = (int(pane_pid), session)
+    for line in (tmux(socket, "list-clients", "-F", "#{client_pid}\t#{session_name}") or "").splitlines():
+        client_pid, session = line.split("\t", 1)
+        clients.setdefault(session, []).append(int(client_pid))
+    return panes, clients
+
+
 def agent_pane(pid):
     """Return (tmux socket, pane id, pane pid, its session, the pane showing it).
 
@@ -321,29 +346,28 @@ def agent_pane(pid):
     if not (env.get("TMUX") and env.get("TMUX_PANE")):
         return None
     socket, pane = env["TMUX"].split(",")[0], env["TMUX_PANE"]
-    listing = tmux(socket, "list-panes", "-a", "-F", "#{pane_pid}\t#{pane_id}\t#{session_name}")
-    if listing is None:
+    state = tmux_state(socket)
+    if state is None or pane not in state[0]:
         return None
-    panes = {}  # pane pid -> pane id
-    session = pane_pid = None
-    for line in listing.splitlines():
-        ppid, pane_id, name = line.split("\t", 2)
-        panes[int(ppid)] = pane_id
-        if pane_id == pane:
-            session, pane_pid = name, int(ppid)
-    if session is None:
-        return None
+    panes, clients = state
+    pane_pid, session = panes[pane]
     if not SIDEKICK_SESSION.match(session):
         return socket, pane, pane_pid, session, pane
     # Find the pane whose process tree holds a client attached to the session.
-    for client in (tmux(socket, "list-clients", "-t", f"={session}", "-F", "#{client_pid}") or "").split():
-        p = int(client)
+    pane_by_pid = {p: pane_id for pane_id, (p, _) in panes.items()}
+    for p in clients.get(session, []):
         while p > 1:
-            if p in panes:
-                return socket, pane, pane_pid, session, panes[p]
+            if p in pane_by_pid:
+                return socket, pane, pane_pid, session, pane_by_pid[p]
             stat = proc_stat(p)
             p = int(stat[1]) if stat else 0
     return socket, pane, pane_pid, session, None
+
+
+def is_hidden(pid):
+    """Whether a running agent is in a sidekick.nvim tmux session that no nvim shows."""
+    found = agent_pane(pid)
+    return bool(found) and found[4] is None
 
 
 def age(seconds):
@@ -378,7 +402,7 @@ def format_rows(sessions, color, with_id):
         title = truncate(s.title or "(untitled)", title_width)
         row = (
             f"{dim}{age(s.updated):>5}{reset} "
-            f"{green}{'●' if s.pid else ' '}{reset} "  # Open in a running agent.
+            f"{green}{'○' if s.hidden else '●' if s.pid else ' '}{reset} "  # Open: hidden or shown.
             f"{agent_color.get(s.agent, '')}{s.agent:<6}{reset} "
             f"{d:<{dir_width}}  "
         )
@@ -524,7 +548,7 @@ def pick(sessions):
         [
             "fzf", "--ansi", "--delimiter=\t", "--with-nth=7", "--tiebreak=index",
             "--prompt=session> ",
-            "--header=enter: resume in nvim · ctrl-t: resume in shell · ctrl-o: cd · ctrl-y: copy id · ●: switch to it",
+            "--header=enter: resume in nvim · ctrl-t: resume in shell · ctrl-o: cd · ctrl-y: copy id · ●: switch to it · ○: attach in nvim",
             "--expect=ctrl-t,ctrl-o,ctrl-y",
             "--preview", f"{me} --preview {{1}} {{2}} {{3}} {{4}} {{5}} {{6}}",
             f"--preview-window=down,50%,wrap,~{PREVIEW_HEADER_LINES}",
@@ -550,6 +574,7 @@ def pick(sessions):
         # Resuming an open session would run two agents on one conversation.
         pid = running_agents().get((agent, sid))
         if pid:
+            tmux_state.cache_clear()  # Panes may have changed while fzf was open.
             return go_to_running(agent, pid, cwd)
     if not os.path.isdir(cwd):
         return error(f"{short_path(cwd)} no longer exists")
@@ -634,13 +659,15 @@ def main():
         description="Switch between recent coding-agent sessions (Claude Code, Codex) with fzf,"
         " or list them, newest first.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="● marks sessions open in a running agent.\n\n"
+        epilog="● marks sessions open in a running agent, and ○ those open in a sidekick tmux\n"
+        "session that no nvim shows.\n\n"
         "In fzf, all actions but ctrl-y first cd to the session's directory:\n"
         "  enter   resume in nvim, in a sidekick terminal\n"
         "  ctrl-t  resume in this terminal\n"
         "  ctrl-o  only cd\n"
         "  ctrl-y  copy the session id\n"
-        "On an open session, enter and ctrl-t switch to its tmux pane instead.\n"
+        "On an open session, enter and ctrl-t switch to its tmux pane instead, or for ○,\n"
+        "attach to it in nvim in a new tmux window.\n"
         "Changing the shell's directory needs the zsh agent-sessions function.\n\n"
         "With --tmux-client, as from the tmux binding prefix C-a, enter, ctrl-t and ctrl-o\n"
         "open a new tmux window instead.",
@@ -676,6 +703,7 @@ def main():
     running = running_agents()
     for s in sessions:
         s.pid = running.get((s.agent, s.id), 0)
+        s.hidden = bool(s.pid) and is_hidden(s.pid)
 
     if args.json:
         for s in sessions:

@@ -204,6 +204,38 @@ local sidekick = {
   config = function(_, opts)
     require("sidekick").setup(opts)
 
+    -- Mark the tmux pane of the sidekick agent whose terminal window has focus
+    -- with @agent_viewing, so libexec/tmux-agent-render can tell a done agent
+    -- you're looking at from one whose terminal is hidden: its nested tmux
+    -- client stays attached either way.
+    local viewing -- The marked pane id.
+    local function set_viewing(pane, wait)
+      if pane == viewing or vim.fn.executable("tmux") == 0 then return end
+      local cmd = { "tmux" }
+      if viewing then vim.list_extend(cmd, { "set", "-pu", "-t", viewing, "@agent_viewing", ";" }) end
+      if pane then
+        local render = vim.fn.expand("~/dotfiles/libexec/tmux-agent-render")
+        vim.list_extend(cmd, { "set", "-p", "-t", pane, "@agent_viewing", "1", ";", "run-shell", "-b", render, ";" })
+      end
+      cmd[#cmd] = nil -- the trailing ";"
+      viewing = pane
+      local job = vim.system(cmd)
+      if wait then job:wait(1000) end
+    end
+    local function focused_agent_pane()
+      local id = vim.w.sidekick_session_id
+      local terminal = id and require("sidekick.cli.terminal").get(id)
+      local parent = terminal and terminal.parent
+      return parent and parent.pane_id and parent:pane_id() or nil
+    end
+    local group = vim.api.nvim_create_augroup("sidekick_agent_viewing", { clear = true })
+    vim.api.nvim_create_autocmd({ "WinEnter", "FocusGained" }, {
+      group = group,
+      callback = function() set_viewing(focused_agent_pane()) end,
+    })
+    vim.api.nvim_create_autocmd("FocusLost", { group = group, callback = function() set_viewing(nil) end })
+    vim.api.nvim_create_autocmd("VimLeavePre", { group = group, callback = function() set_viewing(nil, true) end })
+
     -- Map [[ ]] for jumping between prompts in sidekick terminal buffers
     vim.api.nvim_create_autocmd("FileType", {
       pattern = "sidekick_terminal",

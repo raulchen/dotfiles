@@ -8,7 +8,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/dotfiles/libexec/agent-status busy"
+            "command": "~/dotfiles/libexec/agent-status claude working"
           },
           {
             "type": "command",
@@ -22,18 +22,28 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/dotfiles/libexec/agent-status busy"
+            "command": "~/dotfiles/libexec/agent-status claude working"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/dotfiles/libexec/agent-status claude working"
           }
         ]
       }
     ],
     "Notification": [
       {
-        "matcher": "permission_prompt|idle_prompt",
+        "matcher": "permission_prompt",
         "hooks": [
           {
             "type": "command",
-            "command": "~/dotfiles/libexec/agent-status wait"
+            "command": "~/dotfiles/libexec/agent-status claude blocked"
           }
         ]
       }
@@ -43,7 +53,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/dotfiles/libexec/agent-status done"
+            "command": "~/dotfiles/libexec/agent-status claude done"
           },
           {
             "type": "command",
@@ -57,7 +67,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/dotfiles/libexec/agent-status done"
+            "command": "~/dotfiles/libexec/agent-status claude done"
           }
         ]
       }
@@ -67,7 +77,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/dotfiles/libexec/agent-status done"
+            "command": "~/dotfiles/libexec/agent-status claude clear"
           }
         ]
       }

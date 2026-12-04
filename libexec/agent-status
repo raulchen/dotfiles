@@ -1,35 +1,74 @@
 #!/usr/bin/env bash
-# Record a coding agent's state for the tmux status-bar indicator.
+# Record a coding agent's state on its tmux pane, for the tmux indicators.
 #
-# Usage: ~/dotfiles/libexec/agent-status <busy|wait|done> [--json]
-# Reads the session id and project cwd from hook JSON. --json emits an empty
-# JSON response for hook events whose caller requires one.
+# Usage: ~/dotfiles/libexec/agent-status <claude|codex> <state> [--json]
+#   state: working, blocked, done, idle, or clear to forget the agent.
+#
+# Called from the agents' hooks (claude/settings.json, codex/hooks.json). They
+# run inside the agent, so $TMUX_PANE is the agent's pane. Sets its pane
+# options @agent_state, @agent_id (the hook JSON's session_id) and @agent_kind,
+# or unsets them for clear, then runs libexec/tmux-agent-render in the
+# background to update the window and session indicators. Pane options vanish
+# with the pane; the pane's shell prompt clears them when the agent exits
+# (zsh/zshrc).
+#
+# Hooks must return fast (Codex's time out after 1s), so this does nothing
+# outside tmux or when the pane's options are unchanged, as on most tool calls.
+# --json prints an empty JSON response, for hooks whose caller requires one.
 set -uo pipefail
 
-state=${1:-}
-output=${2:-}
-[[ "$state" == busy || "$state" == wait || "$state" == done ]] || exit 0
-[[ -z "$output" || "$output" == --json ]] || exit 0
+kind=${1:-}
+state=${2:-}
+for arg; do
+  [[ $arg == --json ]] && printf '{}\n'
+done
 
-IFS=$'\t' read -r session_id cwd < <(
-  jq -r '[.session_id // "", .cwd // ""] | @tsv' 2>/dev/null
+[[ $kind == claude || $kind == codex ]] || exit 0
+case $state in
+  working | blocked | done | idle | clear) ;;
+  *) exit 0 ;;
+esac
+[[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]] || exit 0
+
+# Split on the unit separator: read merges runs of a whitespace IFS like tab,
+# which would drop empty fields.
+IFS=$'\x1f' read -r session_id agent_id event tool < <(
+  jq -r '[.session_id, .agent_id, .hook_event_name, .tool_name] | map(. // "" | tostring) | join("\u001f")' \
+    2>/dev/null
 ) || true
+pane=$TMUX_PANE
 
-if [[ "$session_id" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  status_dir=${XDG_CACHE_HOME:-$HOME/.cache}/agent-status
-  status_file=$status_dir/$session_id
-  if [[ "$state" == done ]]; then
-    rm -f "$status_file"
-  else
-    wanted=$(printf '%s\t%s' "$state" "$cwd")
-    current=$(sed -n '1p' "$status_file" 2>/dev/null || true)
-    if [[ "$current" != "$wanted" ]]; then
-      mkdir -p "$status_dir"
-      printf '%s\n' "$wanted" > "$status_file"
-    fi
-  fi
+# Subagents share the main agent's pane. Their tool calls must not mark it
+# working: a background one would keep it working after the turn's Stop, with
+# nothing to reset it. A blocked subagent still blocks on you, so record that,
+# under the main agent's session id. Claude marks subagent events with
+# agent_id; a Codex subagent thread has its own session_id, and inherits the
+# main thread's id as $CODEX_THREAD_ID.
+if [[ $kind == claude && -n $agent_id ]]; then
+  [[ $state == blocked ]] || exit 0
+elif [[ $kind == codex && -n ${CODEX_THREAD_ID:-} && $CODEX_THREAD_ID != "$session_id" ]]; then
+  [[ $state == blocked ]] || exit 0
+  session_id=$CODEX_THREAD_ID
 fi
 
-if [[ "$output" == --json ]]; then
-  printf '{}\n'
+# Tools that wait for your answer, without a permission prompt.
+if [[ $event == PreToolUse && ($tool == AskUserQuestion || $tool == ExitPlanMode) ]]; then
+  state=blocked
 fi
+
+current=$(tmux display-message -p -t "$pane" '#{@agent_state}:#{@agent_id}:#{@agent_kind}' 2>/dev/null) || exit 0
+if [[ $state == clear ]]; then
+  [[ $current == :: ]] && exit 0
+else
+  [[ $current == "$state:$session_id:$kind" ]] && exit 0
+fi
+
+render=$(printf '%q' "${BASH_SOURCE[0]%/*}/tmux-agent-render")
+if [[ $state == clear ]]; then
+  tmux set -pu -t "$pane" @agent_state \; set -pu -t "$pane" @agent_id \; \
+    set -pu -t "$pane" @agent_kind \; run-shell -b "$render"
+else
+  tmux set -p -t "$pane" @agent_state "$state" \; set -p -t "$pane" @agent_id "$session_id" \; \
+    set -p -t "$pane" @agent_kind "$kind" \; run-shell -b "$render"
+fi
+exit 0

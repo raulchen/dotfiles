@@ -11,8 +11,26 @@
 
 set -uo pipefail
 
-# Emits the coloured agent logo (ANSI) for a given cwd, empty if none waiting.
-flag_script="$HOME/dotfiles/libexec/tmux-agent-window-flag"
+# The coding-agent logo (U+F06A9), as UTF-8 bytes so it doesn't depend on the
+# locale.
+agent_logo=$'\xf3\xb0\x9a\xa9'
+
+# Set flag to the ANSI agent flag for "<top state>:<count>", from the options
+# that libexec/tmux-agent-render sets: the logo coloured by the top state
+# (blocked red, done yellow, working cyan), then the count if more than one.
+# Empty without agents.
+agent_flag() {
+  local top="${1%%:*}" count="${1#*:}" color
+  flag=''
+  case "$top" in
+    blocked) color=31 ;;
+    done) color=33 ;;
+    working) color=36 ;;
+    *) return ;;
+  esac
+  [ "$count" -gt 1 ] 2>/dev/null || count=''
+  printf -v flag '\033[%sm%s%s\033[0m' "$color" "$agent_logo" "$count"
+}
 
 # Print the fzf input rows for a mode as <target>\t<display>, where display is
 # the active-row marker + agent flag + the human-readable columns. Shared by the
@@ -23,16 +41,16 @@ emit_rows() {
     session)
       current="$(tmux display-message -p '#{session_name}')"
       # Show the title of the active pane in the session's current window.
-      # <sortkey>\t<target=session_name>\t<path>\t<name>\t<count>\t<title>
+      # <sortkey>\t<target=session_name>\t<agents>\t<name>\t<count>\t<title>
       list="$(tmux list-sessions -F \
-        '#{?#{@svisit},#{@svisit},0}	#{session_name}	#{pane_current_path}	#{session_name}	#{session_windows} windows	#{pane_title}')"
+        '#{?#{@svisit},#{@svisit},0}	#{session_name}	#{@agent_session_top}:#{@agent_session_count}	#{session_name}	#{session_windows} windows	#{pane_title}')"
       ;;
     window)
       session="$(tmux display-message -p '#{session_name}')"
       current="$(tmux display-message -p '#{session_name}:#{window_index}')"
-      # <sortkey>\t<target=session:index>\t<path>\t<index:name>\t<display path>\t<title>
+      # <sortkey>\t<target=session:index>\t<agents>\t<index:name>\t<display path>\t<title>
       list="$(tmux list-windows -t "$session" -F \
-        '#{?#{@wvisit},#{@wvisit},0}	#{session_name}:#{window_index}	#{pane_current_path}	#{window_index}:#{window_name}	#{=/-50/…:#{s|^$HOME|~:pane_current_path}}	#{pane_title}')"
+        '#{?#{@wvisit},#{@wvisit},0}	#{session_name}:#{window_index}	#{@agent_top}:#{@agent_count}	#{window_index}:#{window_name}	#{=/-50/…:#{s|^$HOME|~:pane_current_path}}	#{pane_title}')"
       ;;
   esac
 
@@ -46,16 +64,18 @@ emit_rows() {
   # Then sort by last-visit time (sort key = field 1, desc) and drop the key.
   # String reverse sort is exact for the equal-width ns timestamps and sinks the
   # never-visited "0" rows to the bottom (and the blanked current row below them).
-  # Finally, per row: mark the active row and prepend the agent flag for its cwd.
+  # Finally, per row: mark the active row and prepend its agent flag. The agents
+  # field is "<top>:<count>", never empty, so read's tab splitting can't shift
+  # the fields.
   # Emitted as <target>\t<display>, so fzf shows only field 2 but keeps the
   # target in field 1 for the preview and switch.
   rows="$(printf '%s\n' "$list" \
     | awk -F'\t' -v cur="$current" 'BEGIN { OFS = "\t" } $2 == cur { $1 = "" } { print }' \
     | sort -t$'\t' -k1,1r \
     | cut -f2- \
-    | while IFS=$'\t' read -r target path name detail title; do
+    | while IFS=$'\t' read -r target agents name detail title; do
         [ "$target" = "$current" ] && mark='●' || mark=' '
-        flag="$("$flag_script" "$path" ansi)"
+        agent_flag "$agents"
         printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
           "$target" "$mark" "${flag:- }" "$name" "$detail" "${title:- }"
       done)"

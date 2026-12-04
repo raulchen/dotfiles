@@ -37,13 +37,42 @@
         ]
       }
     ],
-    "Notification": [
+    "PermissionRequest": [
       {
-        "matcher": "permission_prompt",
         "hooks": [
           {
             "type": "command",
             "command": "~/dotfiles/libexec/agents/agent-status claude blocked"
+          }
+        ]
+      }
+    ],
+    "Elicitation": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/dotfiles/libexec/agents/agent-status claude blocked"
+          }
+        ]
+      }
+    ],
+    "ElicitationResult": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/dotfiles/libexec/agents/agent-status claude working"
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/dotfiles/libexec/agents/agent-status claude idle"
           }
         ]
       }

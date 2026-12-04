@@ -13,7 +13,8 @@ buf=$(cat)
 #   instead. Two problems to solve:
 #
 #   1. Skip "nested" clients — ones spawned from within tmux itself (popups,
-#      Claude Code's own `tmux attach`). Their tty is another internal pty.
+#      the `tmux attach` with which sidekick.nvim shows an agent's hidden
+#      session). Their tty is another internal pty.
 #      Detect by walking the client PID's parent chain: if the tmux server
 #      PID is an ancestor, the client was spawned from inside tmux.
 #

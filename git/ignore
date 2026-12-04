@@ -11,6 +11,7 @@ pyrightconfig.json
 
 # Claude Code per-project directories
 **/.claude/settings.local.json
+**/.claude/worktrees/
 CLAUDE.local.md
 temp-claude-files/
 

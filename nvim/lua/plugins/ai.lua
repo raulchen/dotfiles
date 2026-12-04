@@ -28,9 +28,18 @@ local copilot = {
   opts = copilot_opts,
 }
 
+-- Prompt patterns per sidekick tool. agy's ">" is a common start of agent
+-- output (e.g., markdown quotes), so match it only in agy terminals.
+local prompt_patterns = {
+  claude = [[^❯ ]],
+  codex = [[^› ]],
+  agy = [[^\(> \|>$\)]],
+}
+local default_prompt_pattern = [[^\(❯ \|› \)]]
+
 local function jump_to_prompt(direction)
-  -- Match prompt patterns: "❯ " (claude), "› " (codex), "> " or ">" (agy)
-  local pattern = [[^\(❯ \|› \|> \|>$\)]]
+  local tool = vim.b.sidekick_cli
+  local pattern = prompt_patterns[tool and tool.name] or default_prompt_pattern
   local count = vim.v.count1
   -- the upper case 'W' disables wrapping around the file
   local flags = direction == "next" and "W" or "bW"

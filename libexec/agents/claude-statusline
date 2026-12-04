@@ -1,17 +1,16 @@
 #!/bin/bash
 # Render Claude Code's status line from its JSON input.
 
-input=$(cat)
-
-remaining=$(echo "$input" | jq -r '.context_window.remaining_percentage // empty')
-agent_name=$(echo "$input" | jq -r '.agent.name // empty')
-model=$(echo "$input" | jq -r '.model.display_name // empty')
-cost=$(echo "$input" | jq -r '.cost.total_cost_usd // empty')
-input_tokens=$(echo "$input" | jq -r '.context_window.total_input_tokens // empty')
-output_tokens=$(echo "$input" | jq -r '.context_window.total_output_tokens // empty')
-lines_added=$(echo "$input" | jq -r '.cost.total_lines_added // empty')
-lines_removed=$(echo "$input" | jq -r '.cost.total_lines_removed // empty')
-duration_ms=$(echo "$input" | jq -r '.cost.total_duration_ms // empty')
+# Read all fields in one jq call: it runs on every redraw. Split on the unit
+# separator, as read merges runs of a whitespace IFS like tab.
+IFS=$'\x1f' read -r remaining agent_name model cost input_tokens output_tokens \
+  lines_added lines_removed duration_ms < <(
+  jq -r '[.context_window.remaining_percentage, .agent.name, .model.display_name,
+      .cost.total_cost_usd, .context_window.total_input_tokens,
+      .context_window.total_output_tokens, .cost.total_lines_added,
+      .cost.total_lines_removed, .cost.total_duration_ms]
+    | map(. // "" | tostring | gsub("[\u001f\n]"; " ")) | join("\u001f")'
+)
 
 DIM=$'\e[2m'; BOLD=$'\e[1m'; RST=$'\e[0m'
 GREEN=$'\e[92m'; YELLOW=$'\e[93m'; RED=$'\e[91m'

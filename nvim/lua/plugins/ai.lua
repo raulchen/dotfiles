@@ -205,16 +205,16 @@ local sidekick = {
     require("sidekick").setup(opts)
 
     -- Mark the tmux pane of the sidekick agent whose terminal window has focus
-    -- with @agent_viewing, so libexec/tmux-agent-render can tell a done agent
-    -- you're looking at from one whose terminal is hidden: its nested tmux
-    -- client stays attached either way.
+    -- with @agent_viewing, so libexec/agents/tmux-agent-render can tell a done
+    -- agent you're looking at from one whose terminal is hidden: its nested
+    -- tmux client stays attached either way.
     local viewing -- The marked pane id.
     local function set_viewing(pane, wait)
       if pane == viewing or vim.fn.executable("tmux") == 0 then return end
       local cmd = { "tmux" }
       if viewing then vim.list_extend(cmd, { "set", "-pu", "-t", viewing, "@agent_viewing", ";" }) end
       if pane then
-        local render = vim.fn.expand("~/dotfiles/libexec/tmux-agent-render")
+        local render = vim.fn.expand("~/dotfiles/libexec/agents/tmux-agent-render")
         vim.list_extend(cmd, { "set", "-p", "-t", pane, "@agent_viewing", "1", ";", "run-shell", "-b", render, ";" })
       end
       cmd[#cmd] = nil -- the trailing ";"

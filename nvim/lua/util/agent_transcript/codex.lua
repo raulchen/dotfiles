@@ -40,7 +40,7 @@ end
 -- this list contains one candidate.
 ---@param done fun(candidates: AgentTranscriptCandidate[])
 function M.list_candidates(_, cwd, done)
-  local command = vim.fn.expand("~/dotfiles/libexec/codex-live-threads")
+  local command = vim.fn.expand("~/dotfiles/libexec/agents/codex-live-threads")
   if vim.fn.executable(command) ~= 1 then
     vim.schedule(function() done({}) end)
     return

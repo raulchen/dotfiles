@@ -3,11 +3,11 @@
 
 Usage: tmux-agent-render [-S socket]   (default: the server in $TMUX)
 
-Agents record their state in pane options (libexec/agent-status): @agent_state
-is working, blocked, done or idle. This recomputes every indicator from those,
-so it's idempotent and safe to run often or concurrently. It runs in the
-background after each state change, and from tmux hooks (tmux/tmux.conf) when
-panes, windows or clients change.
+Agents record their state in pane options (agent-status, beside this script):
+@agent_state is working, blocked, done or idle. This recomputes every indicator
+from those, so it's idempotent and safe to run often or concurrently. It runs
+in the background after each state change, and from tmux hooks (tmux/tmux.conf)
+when panes, windows or clients change.
 
 Each agent shows in a window: its pane's own, or for an agent in a
 sidekick.nvim tmux session, the window of the nvim attached to that session;

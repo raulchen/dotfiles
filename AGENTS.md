@@ -23,6 +23,8 @@ This dotfiles repository contains configuration files for various development to
 - **`codex/`** - Codex configuration and hooks
 - **`bin/`** - Human-facing commands and utility scripts; added to `PATH`
 - **`libexec/`** - Internal executables invoked by configurations and other scripts; not intended for direct use
+  - `agents/` - Coding-agent integration: status hooks, tmux indicators, retitling, status line
+- **`docs/`** - Cross-tool docs, e.g., `agents.md` for the coding-agent integration
 - **`installers/`** - Per-tool installation scripts
 - **`setup.sh`** - Main setup script that creates configuration symlinks
 

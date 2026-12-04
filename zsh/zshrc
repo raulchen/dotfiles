@@ -247,14 +247,14 @@ if [[ -n "$TMUX" && $PPID == ${${TMUX#*,}%%,*} ]]; then
     }
     add-zsh-hook precmd tmux_update_window_name
     # Forget a coding agent that ran in this pane once it exits or is killed:
-    # its hooks (libexec/agent-status) mark the pane with @agent_* options,
-    # which would otherwise go stale. A prompt means no agent runs in the
-    # foreground. One tmux call that re-renders the agent indicators only if
+    # its hooks (libexec/agents/agent-status) mark the pane with @agent_*
+    # options, which would otherwise go stale. A prompt means no agent runs in
+    # the foreground. One tmux call that re-renders the agent indicators only if
     # something was set; in the background, so it doesn't delay the prompt.
     function tmux_clear_agent_state() {
         local p=$TMUX_PANE
         local unset="set -pu -t $p @agent_state ; set -pu -t $p @agent_id ; set -pu -t $p @agent_kind"
-        tmux if -t $p -F '#{@agent_state}' "$unset ; run-shell -b ~/dotfiles/libexec/tmux-agent-render" &!
+        tmux if -t $p -F '#{@agent_state}' "$unset ; run-shell -b ~/dotfiles/libexec/agents/tmux-agent-render" &!
     }
     add-zsh-hook precmd tmux_clear_agent_state
     # Seed the name for a fresh window without delaying the first prompt.

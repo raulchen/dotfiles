@@ -16,9 +16,9 @@ set -uo pipefail
 agent_logo=$'\xf3\xb0\x9a\xa9'
 
 # Set flag to the ANSI agent flag for "<top state>:<count>", from the options
-# that libexec/tmux-agent-render sets: the logo coloured by the top state
-# (blocked red, done yellow, working cyan), then the count if more than one.
-# Empty without agents.
+# that libexec/agents/tmux-agent-render sets: the logo coloured by the top
+# state (blocked red, done yellow, working cyan), then the count if more than
+# one. Empty without agents.
 agent_flag() {
   local top="${1%%:*}" count="${1#*:}" color
   flag=''

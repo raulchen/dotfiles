@@ -142,8 +142,8 @@ local transcript = M
 ---@field updated_at? number
 
 local formats = {
-  claude = require("util.claude_transcript"),
-  codex = require("util.codex_transcript"),
+  claude = require("util.agent_transcript.claude"),
+  codex = require("util.agent_transcript.codex"),
 }
 
 -- A named Sidekick tool identifies itself directly. For the generic zsh tool,

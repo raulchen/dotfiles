@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Record a coding agent's state on its tmux pane, for the tmux indicators.
 #
-# Usage: ~/dotfiles/libexec/agent-status <claude|codex> <state> [--json]
+# Usage: ~/dotfiles/libexec/agents/agent-status <claude|codex> <state> [--json]
 #   state: working, blocked, done, idle, or clear to forget the agent.
 #
 # Called from the agents' hooks (claude/settings.json, codex/hooks.json). They
 # run inside the agent, so $TMUX_PANE is the agent's pane. Sets its pane
 # options @agent_state, @agent_id (the hook JSON's session_id) and @agent_kind,
-# or unsets them for clear, then runs libexec/tmux-agent-render in the
-# background to update the window and session indicators. Pane options vanish
-# with the pane; the pane's shell prompt clears them when the agent exits
-# (zsh/zshrc).
+# or unsets them for clear, then runs tmux-agent-render (beside this script)
+# in the background to update the window and session indicators. Pane options
+# vanish with the pane; the pane's shell prompt clears them when the agent
+# exits (zsh/zshrc).
 #
 # Hooks must return fast (Codex's time out after 1s), so this does nothing
 # outside tmux or when the pane's options are unchanged, as on most tool calls.

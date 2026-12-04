@@ -1,12 +1,13 @@
 """Shared tmux and /proc helpers for the coding-agent tools.
 
-Used by bin/agent-sessions and libexec/tmux-agent-render, which import it with
-the realpath-resolved libexec directory on sys.path.
+Used by bin/agent-sessions and libexec/agents/tmux-agent-render, which import
+it with the realpath-resolved libexec/agents directory on sys.path.
 
 Agents mark their tmux pane with the pane options @agent_state, @agent_id and
-@agent_kind (libexec/agent-status). An agent run by sidekick.nvim lives in its
-own pane in a hidden tmux session, which an nvim shows by attaching a nested
-tmux client to it; showing_pane() maps such an agent to that nvim's pane.
+@agent_kind (libexec/agents/agent-status). An agent run by sidekick.nvim lives
+in its own pane in a hidden tmux session, which an nvim shows by attaching a
+nested tmux client to it; showing_pane() maps such an agent to that nvim's
+pane.
 """
 
 import functools

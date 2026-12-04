@@ -8,7 +8,9 @@ local prompt_patterns = {
 local default_prompt_pattern = [[^\(❯ \|› \)]]
 
 local function jump_to_prompt(direction)
-  local tool = vim.b.sidekick_cli
+  -- Read the tool from the window: the scrollback snapshot buffer shown in
+  -- normal mode doesn't have the terminal buffer's vim.b.sidekick_cli.
+  local tool = vim.w.sidekick_cli
   local pattern = prompt_patterns[tool and tool.name] or default_prompt_pattern
   local count = vim.v.count1
   -- the upper case 'W' disables wrapping around the file
@@ -19,6 +21,23 @@ local function jump_to_prompt(direction)
 end
 
 local transcript = require("util.agent_transcript")
+
+-- Cycle the layout (bottom -> right -> float) from terminal `t`, and give
+-- every terminal the same one so the next one shown matches. focus() puts
+-- back normal mode and the scrollback position; its startinsert doesn't
+-- survive this keymap, so re-enter terminal mode after it if we were in it.
+local function cycle_layout(t)
+  local layout = ({ bottom = "right", right = "float", float = "bottom" })[t.opts.layout] or "bottom"
+  for _, other in pairs(require("sidekick.cli.terminal").terminals) do
+    other.opts.layout = layout
+  end
+  local insert = vim.fn.mode() == "t"
+  t:hide()
+  t:focus()
+  if insert then
+    vim.schedule(vim.cmd.startinsert)
+  end
+end
 
 -- Lazy only updates the sidekick fork from origin: fetch upstream into
 -- upstream/main and report commits the fork doesn't have. Fetch by URL, so
@@ -80,6 +99,13 @@ local sidekick = {
           next_session = { "<c-]>]", "next_session", mode = "nt", desc = "next session in cwd" },
           prev_session = { "<c-]>[", "prev_session", mode = "nt", desc = "previous session in cwd" },
           select = { "<c-]><c-s>", "select", mode = "nt", desc = "select or start a session" },
+          transcript = {
+            "<c-]><c-h>",
+            function() transcript.open() end,
+            mode = "nt",
+            desc = "open agent transcript snapshot",
+          },
+          cycle_layout = { "<c-]><c-v>", cycle_layout, mode = "nt", desc = "cycle layout: bottom/right/float" },
           hide_ctrl_q = false, -- Disable hiding the terminal with Ctrl-Q in normal mode.
           hide_ctrl_z = false, -- Disable moving focus away from the terminal with Ctrl-Z.
           stopinsert = false, -- Disable entering terminal-normal mode with Ctrl-Q.
@@ -173,35 +199,6 @@ local sidekick = {
       function() require("sidekick.cli").prompt() end,
       mode = { "n", "x" },
       desc = "Sidekick Select Prompt",
-    },
-    {
-      "<c-]><c-h>",
-      transcript.open,
-      mode = { "n", "t" },
-      ft = "sidekick_terminal",
-      desc = "Open agent transcript snapshot",
-    },
-    {
-      "<c-]><c-v>",
-      function()
-        local State = require("sidekick.cli.state")
-        local states = State.get({ terminal = true })
-        for _, state in ipairs(states) do
-          if state.terminal then
-            local opts = state.terminal.opts
-            opts.layout = ({ bottom = "right", right = "float", float = "bottom" })[opts.layout] or "bottom"
-            if state.terminal:is_open() then
-              state.terminal:hide()
-              state.terminal:show()
-              state.terminal:focus()
-              vim.schedule(vim.cmd.startinsert)
-            end
-          end
-        end
-      end,
-      mode = { "n", "t" },
-      ft = "sidekick_terminal",
-      desc = "Cycle sidekick layout: bottom/right/float",
     },
   },
   config = function(_, opts)

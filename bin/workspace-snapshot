@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Snapshot the tmux workspace, and restore it after restarting tmux.
+
+save captures every tmux session but sidekick.nvim's hidden ones: its windows,
+their layouts, and each pane's directory and what runs in it:
+  nvim    its buffers, windows and tabs (:mksession, without terminals), and
+          the coding agents it shows in sidekick terminals
+  agent   a Claude Code or Codex session run directly in the pane
+  shell   anything else; other programs aren't rerun, so save warns about them
+It refuses while any nvim has unsaved buffers, unless --force, and warns about
+agents mid-turn or blocked on you, agents no nvim shows (skipped), and
+non-sidekick nvim terminals with a running job (not restored). Agent sessions
+come from agent-sessions --json.
+
+restore runs outside tmux. It starts the tmux server if needed, recreates the
+sessions detached, types each pane's command into its shell (so the shell
+remains when the command exits), and attaches. nvim panes reopen their
+buffers, unless --no-nvim-session, and resume their agents in sidekick.
+
+Snapshots live in $XDG_STATE_HOME/workspace-snapshot/<time>/, with latest
+pointing to the newest.
+
+Restarting everything:
+  workspace-snapshot save    # check the warnings
+  tmux kill-server           # nvim and the agents exit; transcripts are on disk
+  workspace-snapshot restore
+"""
+
+import argparse
+import glob
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+# Shared tmux and /proc helpers, from libexec/agents/ beside this script's real
+# path (it's run through a symlink on PATH). No __pycache__ in libexec.
+sys.dont_write_bytecode = True
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(BIN), "libexec", "agents"))
+from agent_tmux import SIDEKICK_SESSION, proc_read, proc_stat, showing_pane, tmux, tmux_state  # noqa: E402
+
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "workspace-snapshot"
+)
+SHELLS = {"zsh", "bash", "sh", "fish"}
+RESUME = {"claude": lambda sid: ["claude", "--resume", sid], "codex": lambda sid: ["codex", "resume", sid]}
+SEP = "\x1f"  # Window and session names may hold tabs.
+PANE_FIELDS = (
+    "pane_id", "pane_pid", "pane_index", "pane_active", "pane_current_path", "window_index", "window_active",
+    "window_width", "window_height", "window_layout", "window_name", "session_name",
+)
+
+# nvim, over its RPC socket. Both return JSON.
+NVIM_INSPECT = """(function()
+  local r = { cwd = vim.fn.getcwd(), modified = {}, terminals = {} }
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    local bo = vim.bo[b]
+    if bo.buftype == "" and bo.modified then
+      local name = vim.api.nvim_buf_get_name(b)
+      table.insert(r.modified, name ~= "" and vim.fn.fnamemodify(name, ":~") or "[No Name] #" .. b)
+    elseif bo.buftype == "terminal" and bo.filetype ~= "sidekick_terminal"
+        and bo.channel > 0 and vim.fn.jobwait({ bo.channel }, 0)[1] == -1 then
+      table.insert(r.terminals, vim.api.nvim_buf_get_name(b))
+    end
+  end
+  return vim.json.encode(r)
+end)()"""
+# Without terminals (sidekick reopens its own), whose windows would otherwise
+# come back empty, with their local options, e.g. lualine's rendered
+# statusline, frozen in.
+NVIM_MKSESSION = """(function(path)
+  local saved = vim.o.sessionoptions
+  vim.opt.sessionoptions:remove({ "terminal", "blank", "options", "localoptions" })
+  local ok, err = pcall(vim.cmd, "mksession! " .. vim.fn.fnameescape(path))
+  vim.o.sessionoptions = saved
+  return vim.json.encode({ ok = ok, err = not ok and tostring(err) or nil })
+end)(_A)"""
+
+
+def warn(msg):
+    print(f"warning: {msg}", file=sys.stderr)
+
+
+def die(msg):
+    print(f"workspace-snapshot: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def short_path(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def proc_cwd(pid):
+    """A process's working directory, or None. Linux appends " (deleted)" to a
+    removed one."""
+    try:
+        return os.readlink(f"/proc/{pid}/cwd").removesuffix(" (deleted)")
+    except OSError:
+        return None
+
+
+def tmux_socket():
+    if os.environ.get("TMUX"):
+        return os.environ["TMUX"].split(",")[0]
+    return os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", "default")
+
+
+# save
+
+
+def nvim_socket(pid):
+    """The RPC socket of the nvim TUI process pid: its embedded server's."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    children = []
+    for path in glob.glob(f"/proc/{pid}/task/*/children"):
+        try:
+            with open(path) as f:
+                children += f.read().split()
+        except OSError:
+            pass
+    for p in [*children, str(pid)]:
+        socket = os.path.join(runtime, f"nvim.{p}.0")
+        if os.path.exists(socket):
+            return socket
+    return None
+
+
+def nvim_eval(socket, code, arg=None):
+    """Evaluate a Lua expression returning JSON in a running nvim; None on failure."""
+    expr = f"luaeval({json.dumps(code)}" + (f", {json.dumps(arg)})" if arg is not None else ")")
+    try:
+        proc = subprocess.run(
+            ["nvim", "--headless", "--clean", "--server", socket, "--remote-expr", expr],
+            capture_output=True, text=True, timeout=10,
+        )
+        return json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def open_agents(socket, state):
+    """Map pane id to the agents shown there: [{agent, id, cwd}]. Warns about
+    the agents it skips, and those mid-turn or blocked."""
+    try:
+        out = subprocess.run(
+            [os.path.join(BIN, "agent-sessions"), "--json", "-n", "0"], capture_output=True, text=True, timeout=30
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        warn(f"couldn't list agent sessions: {e}")
+        return {}
+    shown = {}
+    for line in out.splitlines():
+        s = json.loads(line)
+        if not s.get("pid"):
+            continue
+        label = f"{s['agent']} session {s['id']} ({short_path(s['cwd'])})"
+        env = dict(e.split("=", 1) for e in proc_read(s["pid"], "environ") if "=" in e)
+        pane = env.get("TMUX_PANE")
+        if env.get("TMUX", "").split(",")[0] != socket or pane not in state.panes:
+            warn(f"skipping {label}: not in this tmux server")
+            continue
+        at = showing_pane(state, pane)
+        if at is None:
+            warn(f"skipping {label}: no nvim shows it")
+            continue
+        if s.get("state") in ("working", "blocked"):
+            warn(f"{label} is {s['state']}; a restart interrupts it")
+        cwd = proc_cwd(s["pid"]) or s["cwd"]
+        shown.setdefault(at, []).append({"agent": s["agent"], "id": s["id"], "cwd": cwd, "own_pane": at == pane})
+    return shown
+
+
+def save(args):
+    socket = tmux_socket()
+    state = tmux_state(socket)
+    if state is None:
+        die("tmux isn't running")
+    listing = tmux(socket, "list-panes", "-a", "-F", SEP.join(f"#{{{f}}}" for f in PANE_FIELDS)) or ""
+    agents = open_agents(socket, state)
+
+    sessions, nvims, problems = {}, [], []
+    for line in listing.splitlines():
+        row = dict(zip(PANE_FIELDS, line.split(SEP, len(PANE_FIELDS) - 1)))
+        if len(row) != len(PANE_FIELDS) or SIDEKICK_SESSION.match(row["session_name"]):
+            continue
+        session = sessions.setdefault(row["session_name"], {"name": row["session_name"], "windows": {}})
+        window = session["windows"].setdefault(row["window_index"], {
+            "index": int(row["window_index"]), "name": row["window_name"], "active": row["window_active"] == "1",
+            "width": int(row["window_width"]), "height": int(row["window_height"]),
+            "layout": row["window_layout"], "panes": [],
+        })
+        pane = {"index": int(row["pane_index"]), "active": row["pane_active"] == "1",
+                "cwd": row["pane_current_path"].removesuffix(" (deleted)"), "kind": "shell"}
+        window["panes"].append(pane)
+        where = f"{row['session_name']}:{row['window_index']}.{row['pane_index']}"
+
+        stat = proc_stat(row["pane_pid"])
+        fg = int(stat[5]) if stat else -1  # The tty's foreground process group.
+        argv = proc_read(fg, "cmdline") if fg > 0 else []
+        command = os.path.basename(argv[0]) if argv else ""
+        mine = agents.get(row["pane_id"], [])
+        if any(a["own_pane"] for a in mine):
+            a = next(a for a in mine if a["own_pane"])
+            pane.update(kind="agent", agent=a["agent"], id=a["id"], cwd=a["cwd"])
+        elif command == "nvim":
+            pane.update(kind="nvim", agents=[{k: a[k] for k in ("agent", "id", "cwd")} for a in mine])
+            pane["cwd"] = proc_cwd(fg) or pane["cwd"]
+            nvim = nvim_socket(fg)
+            info = nvim and nvim_eval(nvim, NVIM_INSPECT)
+            if not info:
+                warn(f"{where}: couldn't reach its nvim; it restores without its buffers")
+            else:
+                pane["cwd"] = info["cwd"] or pane["cwd"]  # nvim reports "" for a deleted directory.
+                nvims.append((where, pane, nvim))
+                problems += [f"{where}: unsaved {name}" for name in info["modified"]]
+                for name in info["terminals"]:
+                    warn(f"{where}: nvim terminal {name} has a running job; it isn't restored")
+            for a in pane["agents"]:
+                if a["cwd"] != pane["cwd"]:
+                    warn(f"{where}: {a['agent']} {a['id']} runs in {short_path(a['cwd'])}, but sidekick resumes it"
+                         f" in nvim's directory {short_path(pane['cwd'])}")
+        elif fg > 0 and fg not in (int(row["pane_pid"]), os.getpgrp()) and command not in SHELLS:
+            pane["was"] = shlex.join(argv)
+            warn(f"{where} runs `{shlex.join(argv)[:80]}`; it restores as a shell in {short_path(pane['cwd'])}")
+        if not os.path.isdir(pane["cwd"]):
+            warn(f"{where}: {short_path(pane['cwd'])} no longer exists; it restores in ~")
+
+    if not sessions:
+        die("no tmux sessions to save")
+    if problems and not args.force:
+        die("unsaved buffers; save them, or pass --force to lose them on restart:\n  " + "\n  ".join(problems))
+
+    snapshot = os.path.join(STATE_DIR, time.strftime("%Y%m%d-%H%M%S"))
+    os.makedirs(snapshot, exist_ok=True)
+    for where, pane, nvim in nvims:
+        path = os.path.join(snapshot, f"nvim-{where.replace(':', '-')}.vim")
+        result = nvim_eval(nvim, NVIM_MKSESSION, path)
+        if result and result.get("ok"):
+            pane["session"] = os.path.basename(path)
+        else:
+            warn(f"{where}: :mksession failed ({(result or {}).get('err', 'no response')});"
+                 " it restores without its buffers")
+    data = {"created": time.time(), "sessions": [
+        {**s, "windows": sorted(s["windows"].values(), key=lambda w: w["index"])} for s in sessions.values()
+    ]}
+    for s in data["sessions"]:
+        for w in s["windows"]:
+            w["panes"].sort(key=lambda p: p["index"])
+    with open(os.path.join(snapshot, "snapshot.json"), "w") as f:
+        json.dump(data, f, indent=2)
+    latest = os.path.join(STATE_DIR, "latest")
+    tmp = latest + ".tmp"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    os.symlink(os.path.basename(snapshot), tmp)
+    os.replace(tmp, latest)
+
+    for s in data["sessions"]:
+        print(f"{s['name']}:")
+        for w in s["windows"]:
+            print(f"  {w['index']}: " + " | ".join(describe(p) for p in w["panes"]))
+    print(f"Saved to {short_path(snapshot)}")
+    return 0
+
+
+def describe(pane):
+    where = short_path(pane["cwd"])
+    if pane["kind"] == "agent":
+        return f"{pane['agent']} {pane['id'][:8]} in {where}"
+    if pane["kind"] == "nvim":
+        agents = "".join(f" +{a['agent']} {a['id'][:8]}" for a in pane["agents"])
+        return f"nvim{'' if pane.get('session') else ' (no buffers)'}{agents} in {where}"
+    return f"shell in {where}" + (f" (was {pane['was'][:40]})" if pane.get("was") else "")
+
+
+# restore
+
+
+def pane_command(pane, snapshot, with_session):
+    """The command to type into a restored pane's shell, or None."""
+    if pane["kind"] == "agent":
+        return shlex.join(RESUME[pane["agent"]](pane["id"]))
+    if pane["kind"] == "nvim":
+        argv = ["nvim"]
+        if with_session and pane.get("session"):
+            argv += ["-S", os.path.join(snapshot, pane["session"])]
+        for a in pane["agents"]:
+            args = ", ".join(json.dumps(x) for x in RESUME[a["agent"]](a["id"])[1:])
+            argv.append(f"+Sidekick cli start name={a['agent']} args={{{args}}}")
+        return shlex.join(argv)
+    return None
+
+
+def restore(args):
+    if os.environ.get("TMUX") and not args.dry_run:
+        die("run restore outside tmux")
+    snapshot = os.path.realpath(args.snapshot or os.path.join(STATE_DIR, "latest"))
+    try:
+        with open(os.path.join(snapshot, "snapshot.json")) as f:
+            data = json.load(f)
+    except OSError as e:
+        die(f"no snapshot at {short_path(snapshot)}: {e.strerror}")
+
+    def run(*cmd, fake=""):
+        """Run a tmux command; in a dry run, print it and return fake."""
+        if args.dry_run:
+            print(shlex.join(["tmux", *cmd]))
+            return fake
+        # Right after tmux kill-server, the old server may still be exiting
+        # (its programs take a moment), and a client can connect to it.
+        for attempt in range(10):
+            proc = subprocess.run(["tmux", *cmd], capture_output=True, text=True)
+            if proc.returncode == 0 or "server exited unexpectedly" not in proc.stderr:
+                break
+            time.sleep(1)
+        if proc.returncode != 0:
+            die(f"tmux {shlex.join(cmd)}: {proc.stderr.strip()}")
+        return proc.stdout.strip()
+
+    def sidekick_sessions():
+        out = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True)
+        return sum(1 for name in out.stdout.split() if SIDEKICK_SESSION.match(name))
+
+    # sidekick names an agent's tmux session after nvim's directory, adding a
+    # suffix if taken. nvims started at once in one directory pick the same
+    # name, and all but one attach to that session instead of resuming their
+    # agent. So before starting agents in a directory that already has some,
+    # wait until the earlier ones have their sessions.
+    expected, agent_dirs = (0 if args.dry_run else sidekick_sessions()), set()
+
+    def wait_for_agents(cwd):
+        if args.dry_run or cwd not in agent_dirs:
+            return
+        deadline = time.time() + 30
+        while sidekick_sessions() < expected:
+            if time.time() > deadline:
+                warn(f"agents in {short_path(cwd)} are slow to start; the next may attach to an earlier one")
+                return
+            time.sleep(0.5)
+
+    for s in data["sessions"]:
+        if subprocess.run(["tmux", "has-session", "-t", f"={s['name']}"], capture_output=True).returncode == 0:
+            msg = f"session {s['name']} already exists; kill it first, or run restore on a fresh tmux server"
+            warn(msg) if args.dry_run else die(msg)
+
+    n = 0
+    for s in data["sessions"]:
+        active = None
+        for i, w in enumerate(s["windows"]):
+            first = w["panes"][0]
+            cwd = first["cwd"] if os.path.isdir(first["cwd"]) else os.path.expanduser("~")
+            n += 1
+            fake = f"@{n} %{n}.0 {w['index']}"
+            if i == 0:
+                out = run("new-session", "-d", "-s", s["name"], "-x", str(w["width"]), "-y", str(w["height"]),
+                          "-c", cwd, "-P", "-F", "#{window_id} #{pane_id} #{window_index}", fake=fake)
+            else:
+                out = run("new-window", "-d", "-t", f"={s['name']}:{w['index']}", "-c", cwd,
+                          "-P", "-F", "#{window_id} #{pane_id} #{window_index}", fake=fake)
+            window, pane_id, index = out.split()
+            if index != str(w["index"]):
+                run("move-window", "-s", window, "-t", f"={s['name']}:{w['index']}")
+            panes = [pane_id]
+            for j, p in enumerate(w["panes"][1:], 1):
+                cwd = p["cwd"] if os.path.isdir(p["cwd"]) else os.path.expanduser("~")
+                panes.append(run("split-window", "-d", "-t", window, "-c", cwd, "-P", "-F", "#{pane_id}",
+                                 fake=f"%{n}.{j}"))
+            if len(panes) > 1:
+                run("select-layout", "-t", window, w["layout"])
+            for p, target in zip(w["panes"], panes):
+                if not os.path.isdir(p["cwd"]):
+                    warn(f"{short_path(p['cwd'])} no longer exists; using ~")
+                command = pane_command(p, snapshot, not args.no_nvim_session)
+                agents = p.get("agents", [])
+                if agents:
+                    wait_for_agents(p["cwd"])
+                if command:
+                    run("send-keys", "-t", target, "-l", command)
+                    run("send-keys", "-t", target, "Enter")
+                if agents:
+                    expected += len(agents)
+                    agent_dirs.add(p["cwd"])
+                if p["active"]:
+                    run("select-pane", "-t", target)
+            if w["active"]:
+                active = window
+        if active:
+            run("select-window", "-t", active)
+
+    if args.dry_run:
+        return 0
+    first = data["sessions"][0]["name"]
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        os.execvp("tmux", ["tmux", "attach", "-t", f"={first}"])
+    print(f"Restored; attach with: tmux attach -t {first}")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Snapshot the tmux workspace (windows, panes, directories, nvim buffers, coding agents),"
+        " and restore it after restarting tmux.",
+        epilog="Restarting everything: workspace-snapshot save; tmux kill-server; workspace-snapshot restore",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("save", help="snapshot the running workspace")
+    p.add_argument("-f", "--force", action="store_true", help="save even if nvim has unsaved buffers")
+    p = sub.add_parser("restore", help="recreate a snapshot, outside tmux")
+    p.add_argument("snapshot", nargs="?", help="snapshot directory (default: the latest)")
+    p.add_argument("--no-nvim-session", action="store_true", help="start nvim without its saved buffers")
+    p.add_argument("-n", "--dry-run", action="store_true", help="print the tmux commands instead")
+    args = parser.parse_args()
+    return save(args) if args.command == "save" else restore(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

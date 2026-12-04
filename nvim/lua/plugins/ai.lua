@@ -1,33 +1,3 @@
-local copilot_keys = {
-  {
-    "<leader>ac",
-    function() require("copilot.suggestion").toggle_auto_trigger() end,
-    desc = "Copilot: Toggle auto suggestion",
-  },
-}
-
-local copilot_opts = {
-  suggestion = {
-    -- keymaps are managed by blink
-    keymap = {
-      accept = false,
-      next = false,
-      prev = false,
-      dismiss = false,
-    },
-  },
-  filetypes = {
-    gitcommit = true,
-  }
-}
-
-local copilot = {
-  "zbirenbaum/copilot.lua",
-  cmd = "Copilot",
-  keys = copilot_keys,
-  opts = copilot_opts,
-}
-
 -- Prompt patterns per sidekick tool. agy's ">" is a common start of agent
 -- output (e.g., markdown quotes), so match it only in agy terminals.
 local prompt_patterns = {
@@ -82,11 +52,9 @@ local sidekick = {
     vim.api.nvim_create_autocmd("User", { pattern = "LazyUpdate", callback = check_sidekick_upstream })
   end,
   opts = {
+    -- Next Edit Suggestions are on by default; this config uses only the CLI.
     nes = {
       enabled = false,
-      diff = {
-        inline = false,
-      },
     },
     cli = {
       absolute_paths = true,
@@ -154,19 +122,6 @@ local sidekick = {
     },
   },
   keys = {
-    {
-      "<leader>an",
-      function()
-        local nes = require("sidekick.nes")
-        if not nes.have() then
-          nes.update()
-        else
-          require("sidekick").nes_jump_or_apply()
-        end
-      end,
-      expr = true,
-      desc = "Request/Goto/Apply Next Edit Suggestion",
-    },
     {
       "<c-.>",
       function() require("sidekick.cli").toggle() end,
@@ -252,16 +207,6 @@ local sidekick = {
   config = function(_, opts)
     require("sidekick").setup(opts)
 
-    Snacks.toggle({
-      name = "Sidekick NES",
-      get = function()
-        return require("sidekick.nes").enabled
-      end,
-      set = function(state)
-        require("sidekick.nes").enable(state)
-      end,
-    }):map("<leader>aN")
-
     -- Map [[ ]] for jumping between prompts in sidekick terminal buffers
     vim.api.nvim_create_autocmd("FileType", {
       pattern = "sidekick_terminal",
@@ -290,6 +235,5 @@ if os.getenv("NVIM_DEV") == "0" then
 end
 
 return {
-  copilot,
   sidekick,
 }

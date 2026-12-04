@@ -1,21 +1,3 @@
-local function copilot_suggest(fn_name, visible_only)
-  local ok, copilot = pcall(require, "copilot.suggestion")
-  if not ok or not copilot then
-    vim.notify("Copilot plugin not found", vim.log.levels.WARN)
-    return false
-  end
-
-  if visible_only == nil then
-    visible_only = true
-  end
-  if visible_only and not copilot.is_visible() then
-    return false
-  end
-
-  copilot[fn_name]()
-  return true
-end
-
 ---@module 'blink.cmp'
 ---@type blink.cmp.Config
 local blink_opts = {
@@ -27,30 +9,9 @@ local blink_opts = {
     ['<C-f>'] = { 'scroll_documentation_down', 'fallback' },
     ['<C-k>'] = { 'show_signature', 'hide_signature', 'fallback' },
     ['<CR>'] = { 'accept', 'fallback' },
-    ['<Tab>'] = {
-      function() return copilot_suggest("accept") end,
-      function() -- sidekick next edit suggestion
-        return require("sidekick").nes_jump_or_apply()
-      end,
-      'snippet_forward',
-      'fallback',
-    },
+    ['<Tab>'] = { 'snippet_forward', 'fallback' },
     ['<S-Tab>'] = { 'snippet_backward', 'fallback' },
-    ['<C-e>'] = {
-      function() return copilot_suggest("accept_line") end,
-      'fallback',
-    },
-    ['<Esc>'] = {
-      function() return copilot_suggest("dismiss") end,
-      'cancel',
-      'fallback',
-    },
-    ['<C-s>'] = {
-      function() return copilot_suggest("next", false) end,
-    },
-    ['<C-S-s>'] = {
-      function() return copilot_suggest("prev", false) end,
-    },
+    ['<Esc>'] = { 'cancel', 'fallback' },
   },
   cmdline = {
     keymap = {

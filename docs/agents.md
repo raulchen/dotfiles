@@ -16,7 +16,7 @@ terminals only.
   are blocked on you, finished but unseen, or working, with a count when there
   are several. The tmux switchers show the same.
 - **Session picker** (`agent-sessions`): browse recent sessions of all agents,
-  resume one, or jump to it if it's already running.
+  running ones first by urgency, and resume one or jump to a running one.
 - **Session titles**: after the first turn, sessions are retitled from the
   whole turn rather than the first prompt.
 
@@ -30,7 +30,7 @@ give it the tmux indicators; the rest add features.
 | Lifecycle hooks | Call `agent-status <kind> <state>` on lifecycle events, with the hook JSON (`session_id`) on stdin. | `claude/settings.json`, `codex/hooks.json` |
 | State recorder | Stores the state on the agent's tmux pane and re-renders. | `libexec/agents/agent-status` |
 | tmux rendering | Agent-independent: reads pane states, keyed by pane. | `libexec/agents/tmux-agent-render` |
-| Session adapter | A class with `sessions`, `preview`, `resume_command` and `running`, registered in `AGENTS`. | `bin/agent-sessions` |
+| Session adapter | A class with `sessions`, `session`, `preview`, `resume_command` and `running`, registered in `AGENTS`. | `bin/agent-sessions` |
 | Transcript format | A module with `list_candidates`, `resolve` and `render`, registered in `formats`. | `nvim/lua/util/agent_transcript/` |
 | sidekick tool | The tool's command, and its prompt pattern for `]]`/`[[`. | `nvim/lua/plugins/ai.lua` |
 | Retitle (optional) | A hook script that sets the session title after the first turn. | `libexec/agents/*-retitle` |

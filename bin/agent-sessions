@@ -12,7 +12,9 @@ In fzf, all actions but ctrl-y first cd to the session's directory:
   ctrl-y  copy the session id
 
 A ● marks sessions open in a running agent, and ○ those open in a
-sidekick.nvim tmux session that no nvim shows. Its colour is the agent's
+sidekick.nvim tmux session that no nvim shows. They're listed first, by
+urgency (blocked, done, working, then idle), and always shown, even if older
+than the recent sessions --limit selects. Its colour is the agent's
 state, which the agents' hooks set on their tmux pane
 (libexec/agents/agent-status), found in our tmux server by the pane option
 @agent_id: red blocked on you, yellow done with a turn you haven't seen, cyan
@@ -72,6 +74,7 @@ class Session:
     path: str
     pid: int = 0  # The running agent's pid, if the session is open.
     hidden: bool = False  # Open in a sidekick.nvim tmux session that no nvim shows.
+    state: str = ""  # An open session's state in tmux: working, blocked, done or idle.
 
 
 def one_line(text):
@@ -118,6 +121,11 @@ class Agent:
         """Return up to limit recent Sessions, newest first; with cwd_filter,
         only those started in that directory."""
         raise NotImplementedError
+
+    def session(self, sid):
+        """Return the Session with this id, or None. Used for open sessions
+        older than the recent ones listed."""
+        return None
 
     def preview(self, sid, path):
         """Return (git branch, start time or None, the latest PREVIEW_TURNS
@@ -217,18 +225,29 @@ class Claude(Agent):
         for mtime, path in files:
             if len(sessions) >= limit:
                 break
-            try:
-                parsed = self.parse(path)
-            except OSError:
-                continue
-            if not parsed:
-                continue
-            title, cwd = parsed
-            if cwd_filter and cwd != cwd_filter:
-                continue
-            sid = os.path.splitext(os.path.basename(path))[0]
-            sessions.append(Session(self.name, sid, cwd, title, mtime, path))
+            s = self.from_file(path, mtime)
+            if s and not (cwd_filter and s.cwd != cwd_filter):
+                sessions.append(s)
         return sessions
+
+    def session(self, sid):
+        for path in glob.glob(os.path.join(self.config_dir(), "projects", "*", f"{glob.escape(sid)}.jsonl")):
+            try:
+                return self.from_file(path, os.path.getmtime(path))
+            except OSError:
+                pass
+        return None
+
+    def from_file(self, path, mtime):
+        try:
+            parsed = self.parse(path)
+        except OSError:
+            return None
+        if not parsed:
+            return None
+        title, cwd = parsed
+        sid = os.path.splitext(os.path.basename(path))[0]
+        return Session(self.name, sid, cwd, title, mtime, path)
 
     def preview(self, sid, path):
         started = None
@@ -304,7 +323,7 @@ class Codex(Agent):
         dbs = glob.glob(os.path.join(home, f"{name}_*.sqlite"))
         return max(dbs, key=os.path.getmtime, default=None)
 
-    def sessions(self, limit, cwd_filter):
+    def sessions(self, limit, cwd_filter, sid=None):
         db = self.latest_db("state")
         if not db:
             return []
@@ -315,12 +334,13 @@ class Codex(Agent):
               AND source NOT LIKE '{%'
               AND (COALESCE(name, '') != '' OR COALESCE(preview, '') != '' OR COALESCE(title, '') != '')
               AND (? IS NULL OR cwd = ?)
+              AND (? IS NULL OR id = ?)
             ORDER BY updated_at DESC
             LIMIT ?
         """
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
-            rows = conn.execute(query, (cwd_filter, cwd_filter, limit)).fetchall()
+            rows = conn.execute(query, (cwd_filter, cwd_filter, sid, sid, limit)).fetchall()
             conn.close()
         except sqlite3.Error as e:
             print(f"agent-sessions: can't read Codex threads: {e}", file=sys.stderr)
@@ -329,6 +349,10 @@ class Codex(Agent):
             Session(self.name, sid, cwd or "", one_line(title), float(updated), path or "")
             for sid, cwd, title, updated, path in rows
         ]
+
+    def session(self, sid):
+        found = self.sessions(1, None, sid)
+        return found[0] if found else None
 
     def preview(self, sid, path):
         branch, started, turns = "", None, []
@@ -480,12 +504,13 @@ def truncate(text, width):
 # The open-session dot's colour by agent state; gray for idle or unknown.
 STATE_COLOR = {"blocked": "\033[31m", "done": "\033[33m", "working": "\033[36m"}
 IDLE_COLOR = "\033[90m"
+# Open sessions sort first, most urgent first; then idle or unknown.
+STATE_URGENCY = {"blocked": 0, "done": 1, "working": 2}
 
 
 def format_rows(sessions, color, with_id):
     dim, reset = ("\033[2m", "\033[0m") if color else ("", "")
     agent_color = {name: agent.color for name, agent in AGENTS.items()} if color else {}
-    states = agent_states() if color else {}
     cols = os.get_terminal_size().columns if sys.stdout.isatty() else 200
     dirs = [truncate(short_path(s.cwd), 40) for s in sessions]
     dir_width = max((len(d) for d in dirs), default=0)
@@ -494,7 +519,7 @@ def format_rows(sessions, color, with_id):
     rows = []
     for s, d in zip(sessions, dirs):
         title = truncate(s.title or "(untitled)", title_width)
-        dot = STATE_COLOR.get(states.get(s.id), IDLE_COLOR) if color else ""
+        dot = STATE_COLOR.get(s.state, IDLE_COLOR) if color else ""
         row = (
             f"{dim}{age(s.updated):>5}{reset} "
             f"{dot}{'○' if s.hidden else '●' if s.pid else ' '}{reset} "  # Open: hidden or shown.
@@ -672,7 +697,8 @@ def run_in(cwd, cmd):
 def main():
     parser = argparse.ArgumentParser(
         description="Switch between recent coding-agent sessions"
-        f" ({', '.join(agent.title for agent in AGENTS.values())}) with fzf, or list them, newest first.",
+        f" ({', '.join(agent.title for agent in AGENTS.values())}) with fzf, or list them: open sessions"
+        " first, most urgent first, then the others, newest first.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="● marks sessions open in a running agent, and ○ those open in a sidekick tmux\n"
         "session that no nvim shows, coloured by the agent's state in tmux: red blocked,\n"
@@ -714,12 +740,25 @@ def main():
     for name, agent in AGENTS.items():
         if args.agent in (None, name):
             sessions += agent.sessions(args.limit, cwd_filter)
-    sessions.sort(key=lambda s: s.updated, reverse=True)
-    sessions = sessions[: args.limit]
+    # Open sessions first, most urgent first, all of them even if older than the
+    # recent ones; then the other recent sessions, up to the limit in all.
     running = running_agents()
+    listed = {(s.agent, s.id) for s in sessions}
+    for (name, sid) in running:
+        if args.agent in (None, name) and (name, sid) not in listed:
+            s = AGENTS[name].session(sid)
+            if s and not (cwd_filter and s.cwd != cwd_filter):
+                sessions.append(s)
+    states = agent_states()
     for s in sessions:
         s.pid = running.get((s.agent, s.id), 0)
         s.hidden = bool(s.pid) and is_hidden(s.pid)
+        s.state = states.get(s.id, "") if s.pid else ""
+    sessions.sort(key=lambda s: s.updated, reverse=True)
+    # sorted() is stable, so sessions with the same state stay newest first.
+    open_ = sorted((s for s in sessions if s.pid), key=lambda s: STATE_URGENCY.get(s.state, 3))
+    rest = [s for s in sessions if not s.pid]
+    sessions = open_ + rest[: max(0, args.limit - len(open_))]
 
     if args.json:
         for s in sessions:

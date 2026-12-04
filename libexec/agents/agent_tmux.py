@@ -19,7 +19,7 @@ SIDEKICK_SESSION = re.compile(r"^[a-z_]+-[0-9a-f]+-")  # sidekick.nvim's tmux se
 
 # A row of `list-panes -a`. A window linked into several sessions lists its
 # panes once per session. extra holds the values of tmux_state()'s extra formats.
-Pane = namedtuple("Pane", "id pid window state agent_id session_id session extra")
+Pane = namedtuple("Pane", "id pid window state agent_id agent_kind session_id session extra")
 # A tmux client and the session and window it currently shows.
 Client = namedtuple("Client", "pid window session")
 # panes maps pane id to its first row; rows holds every row.
@@ -60,8 +60,8 @@ def tmux_state(socket, extra=()):
     extra is a tuple of formats to also read for each pane, e.g. window options.
     Cached: call tmux_state.cache_clear() to read it again.
     """
-    fields = ("#{pane_id}", "#{pane_pid}", "#{window_id}", "#{@agent_state}", "#{@agent_id}", *extra,
-              "#{session_id}", "#{session_name}")
+    fields = ("#{pane_id}", "#{pane_pid}", "#{window_id}", "#{@agent_state}", "#{@agent_id}", "#{@agent_kind}",
+              *extra, "#{session_id}", "#{session_name}")
     listing = tmux(socket, "list-panes", "-a", "-F", "\t".join(fields))
     if listing is None:
         return None
@@ -72,9 +72,9 @@ def tmux_state(socket, extra=()):
         values = line.split("\t", len(fields) - 1)
         if len(values) != len(fields):
             continue
-        pane_id, pane_pid, window, state, agent_id = values[:5]
-        row = Pane(pane_id, int(pane_pid), window, state, agent_id, values[5 + n], values[6 + n],
-                   tuple(values[5 : 5 + n]))
+        pane_id, pane_pid, window, state, agent_id, agent_kind = values[:6]
+        row = Pane(pane_id, int(pane_pid), window, state, agent_id, agent_kind, values[6 + n], values[7 + n],
+                   tuple(values[6 : 6 + n]))
         rows.append(row)
         panes.setdefault(pane_id, row)
     for line in (tmux(socket, "list-clients", "-F", "#{client_pid}\t#{window_id}\t#{session_name}") or "").splitlines():

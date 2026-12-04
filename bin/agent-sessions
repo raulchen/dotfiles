@@ -309,8 +309,8 @@ class Codex(Agent):
     """Codex: the threads table in $CODEX_HOME/state_*.sqlite (default
     ~/.codex), with prompts from thread_history_*.sqlite. Subagent, archived,
     and empty threads are skipped. Running agents come from its processes: the
-    id after `resume`, else the thread created in the process's directory when
-    it started."""
+    id its hooks recorded on its tmux pane, else the id after `resume`, else
+    the thread created in the process's directory when it started."""
 
     name, title, color = "codex", "Codex", "\033[36m"
 
@@ -395,6 +395,10 @@ class Codex(Agent):
 
     def thread_for(self, pid, args, conn, btime):
         """The thread a running Codex TUI has open."""
+        # Exact, and follows /new: the id its hooks recorded on its tmux pane.
+        recorded = recorded_session(pid, self.name)
+        if recorded:
+            return recorded
         if "resume" in args:
             i = args.index("resume")
             if i + 1 < len(args) and self.UUID.fullmatch(args[i + 1]):
@@ -450,13 +454,8 @@ def running_agents():
 # Jumping to a running agent in tmux.
 
 
-def agent_pane(pid):
-    """Return (tmux socket, pane id, pane pid, its session, the pane showing it).
-
-    The pane showing it is the agent's own pane, or for an agent in a
-    sidekick.nvim tmux session, the pane of the nvim attached to that session;
-    None if no nvim is attached. Returns None if the agent isn't in tmux.
-    """
+def tmux_pane_of(pid):
+    """Return (tmux socket, pane id, server State) of a process's tmux pane, or None."""
     env = dict(e.split("=", 1) for e in proc_read(pid, "environ") if "=" in e)
     if not (env.get("TMUX") and env.get("TMUX_PANE")):
         return None
@@ -464,8 +463,30 @@ def agent_pane(pid):
     state = tmux_state(socket)
     if state is None or pane not in state.panes:
         return None
-    found = state.panes[pane]
-    return socket, pane, found.pid, found.session, showing_pane(state, pane)
+    return socket, pane, state
+
+
+def recorded_session(pid, kind):
+    """The session id that the hooks of a running agent of this kind recorded
+    on its tmux pane (libexec/agents/agent-status), or None."""
+    found = tmux_pane_of(pid)
+    pane = found and found[2].panes[found[1]]
+    return pane.agent_id if pane and pane.agent_kind == kind and pane.agent_id else None
+
+
+def agent_pane(pid):
+    """Return (tmux socket, pane id, pane pid, its session, the pane showing it).
+
+    The pane showing it is the agent's own pane, or for an agent in a
+    sidekick.nvim tmux session, the pane of the nvim attached to that session;
+    None if no nvim is attached. Returns None if the agent isn't in tmux.
+    """
+    found = tmux_pane_of(pid)
+    if not found:
+        return None
+    socket, pane, state = found
+    row = state.panes[pane]
+    return socket, pane, row.pid, row.session, showing_pane(state, pane)
 
 
 def agent_states():
@@ -506,6 +527,7 @@ STATE_COLOR = {"blocked": "\033[31m", "done": "\033[33m", "working": "\033[36m"}
 IDLE_COLOR = "\033[90m"
 # Open sessions sort first, most urgent first; then idle or unknown.
 STATE_URGENCY = {"blocked": 0, "done": 1, "working": 2}
+STATE_LABEL = {"blocked": "blocked on you", "done": "finished, unseen"}  # In the preview; others as is.
 
 
 def format_rows(sessions, color, with_id):
@@ -559,10 +581,13 @@ def preview(agent, sid, path, cwd, updated, title):
     times = [f"active {ago(float(updated))}"]
     if started:
         times.insert(0, f"started {time.strftime('%b %d %H:%M', time.localtime(started))} ({ago(started)})")
+    # The live state of an open session, read now rather than when fzf started.
+    state = agent_states().get(sid)
+    state = f"{STATE_COLOR.get(state, IDLE_COLOR)}{STATE_LABEL.get(state, state)}{reset}{dim} · " if state else ""
     # Keep in sync with PREVIEW_HEADER_LINES.
     print(f"{bold}{title or '(untitled)'}{reset}")
     print(f"{dim}{' · '.join(filter(None, [agent, short_path(cwd), branch]))}{reset}")
-    print(f"{dim}{' · '.join(times + [sid])}{reset}")
+    print(f"{state}{dim}{' · '.join(times + [sid])}{reset}")
     width = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 80)
     for prompt, reply in reversed(turns):
         # Indent the prompt, and put its "›" marker in the first line's indent.

@@ -29,8 +29,8 @@ local copilot = {
 }
 
 local function jump_to_prompt(direction)
-  -- Match prompt patterns: "❯ " (claude), "› " (codex), " ┌────" (cursor), " >" (gemini)
-  local pattern = [[^\(❯ \|› \| ┌────\| >\)]]
+  -- Match prompt patterns: "❯ " (claude), "› " (codex), "> " or ">" (agy)
+  local pattern = [[^\(❯ \|› \|> \|>$\)]]
   local count = vim.v.count1
   -- the upper case 'W' disables wrapping around the file
   local flags = direction == "next" and "W" or "bW"
@@ -133,6 +133,11 @@ local sidekick = {
         enabled = true,
       },
       tools = {
+        agy = {
+          cmd = { "agy" },
+          is_proc = "\\<agy\\>",
+          continue = { "--continue" },
+        },
         claude = {
           cmd = { "claude", "--allow-dangerously-skip-permissions" },
         },

@@ -23,14 +23,17 @@ has focus (nvim/lua/plugins/ai.lua). The write is conditional in tmux, so a
 newer state from a hook in the meantime isn't overwritten.
 
 Sets, and unsets where they no longer apply:
+  pane    @agent_pane_top    the top state of the agents the pane shows:
+                             blocked > done > working
+          @agent_pane_count  the number of working, blocked or done agents it
+                             shows
   window  @agent_flag    the status-line string: the logo, coloured by the top
-                         state (blocked red, done yellow, working cyan), then
-                         the count of agents if more than one
-          @agent_top     the top state: blocked > done > working
-          @agent_count   the number of working, blocked or done agents
-  session @agent_session_top, @agent_session_count, over its windows; named
-                         apart from the window options, since tmux formats
-                         fall through from pane to window to session options
+                         state over its panes (blocked red, done yellow,
+                         working cyan), then the count of agents if more than
+                         one
+  session @agent_session_top, @agent_session_count, over its windows
+Each scope's names differ, since tmux formats fall through from pane to window
+to session options.
   global  @agent_any     1 if any pane has an agent state, a cheap guard for
                          tmux hooks
 
@@ -50,18 +53,24 @@ TOP = {rank: state for state, rank in RANK.items()}
 COLOR = {"blocked": "red", "done": "yellow", "working": "cyan"}
 STATES = (*RANK, "idle")
 
-WINDOW_OPTIONS = ("@agent_flag", "@agent_top", "@agent_count")
+PANE_OPTIONS = ("@agent_pane_top", "@agent_pane_count")
+WINDOW_OPTIONS = ("@agent_flag",)
 SESSION_OPTIONS = ("@agent_session_top", "@agent_session_count")
-# Read with the panes; pane formats fall through to window, session and global options.
-EXTRA = tuple(f"#{{{name}}}" for name in (*WINDOW_OPTIONS, *SESSION_OPTIONS, "@agent_any", "@agent_viewing"))
+# Read with the panes; pane formats fall through to window, session and global
+# options. Indices into Pane.extra:
+EXTRA_NAMES = (*WINDOW_OPTIONS, *SESSION_OPTIONS, "@agent_any", "@agent_viewing", *PANE_OPTIONS)
+EXTRA = tuple(f"#{{{name}}}" for name in EXTRA_NAMES)
+FLAG, SESSION, ANY, VIEWING, PANE = slice(0, 1), slice(1, 3), 3, 4, slice(5, 7)
 
 
 def window_values(rank, count):
     if not count:
-        return ("", "", "")
-    top = TOP[rank]
-    flag = f"#[fg={COLOR[top]}]{LOGO}{count if count > 1 else ''} #[default]"
-    return (flag, top, str(count))
+        return ("",)
+    return (f"#[fg={COLOR[TOP[rank]]}]{LOGO}{count if count > 1 else ''} #[default]",)
+
+
+def top_and_count(rank, count):
+    return (TOP[rank], str(count)) if count else ("", "")
 
 
 def main(argv):
@@ -80,6 +89,7 @@ def main(argv):
     viewed = {c.window for c in state.clients if not SIDEKICK_SESSION.match(c.session)}
     commands = []
     windows = {}  # window id -> [top rank, count]
+    panes = {}  # id of the pane showing agents -> [top rank, count]
     any_agent = False
     for pane in state.panes.values():
         if pane.state not in STATES:
@@ -91,26 +101,26 @@ def main(argv):
         if shown is None:
             continue
         window = state.panes[shown].window
-        seen = window in viewed and (shown == pane.id or pane.extra[6] == "1")
+        seen = window in viewed and (shown == pane.id or pane.extra[VIEWING] == "1")
         if pane.state == "done" and seen:
             set_idle = f"set -p -t {pane.id} @agent_state idle"
             commands.append(("if", "-F", "-t", pane.id, "#{==:#{@agent_state},done}", set_idle))
             continue
-        counts = windows.setdefault(window, [0, 0])
-        counts[0] = max(counts[0], RANK[pane.state])
-        counts[1] += 1
+        for counts in (windows.setdefault(window, [0, 0]), panes.setdefault(shown, [0, 0])):
+            counts[0] = max(counts[0], RANK[pane.state])
+            counts[1] += 1
 
     # Current values, per window and session, from the panes' rows.
     current_windows, current_sessions, session_windows = {}, {}, {}
     current_any = ""
     for row in state.rows:
-        current_windows[row.window] = row.extra[0:3]
-        current_sessions[row.session_id] = row.extra[3:5]
+        current_windows[row.window] = row.extra[FLAG]
+        current_sessions[row.session_id] = row.extra[SESSION]
         session_windows.setdefault(row.session_id, set()).add(row.window)
-        current_any = row.extra[5]
+        current_any = row.extra[ANY]
 
     def update(scope, target, names, old, new):
-        # scope: -w for window options, () for session options.
+        # scope: -p for pane options, -w for window options, () for session options.
         for name, before, after in zip(names, old, new):
             if before != after:
                 if after:
@@ -118,6 +128,8 @@ def main(argv):
                 else:
                     commands.append(("set", *scope, "-u", "-t", target, name))
 
+    for pane in state.panes.values():
+        update(("-p",), pane.id, PANE_OPTIONS, pane.extra[PANE], top_and_count(*panes.get(pane.id, (0, 0))))
     for window, old in current_windows.items():
         update(("-w",), window, WINDOW_OPTIONS, old, window_values(*windows.get(window, (0, 0))))
     for session, old in current_sessions.items():
@@ -125,8 +137,7 @@ def main(argv):
         for window in session_windows[session]:
             r, c = windows.get(window, (0, 0))
             rank, count = max(rank, r), count + c
-        new = (TOP[rank], str(count)) if count else ("", "")
-        update((), session, SESSION_OPTIONS, old, new)
+        update((), session, SESSION_OPTIONS, old, top_and_count(rank, count))
     if any_agent and current_any != "1":
         commands.append(("set", "-g", "@agent_any", "1"))
     elif not any_agent and current_any:

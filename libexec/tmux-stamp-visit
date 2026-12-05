@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# Stamp the focused window and its session with a "last visited" timestamp
+# Stamp the focused pane and its session with a "last visited" timestamp
 # (epoch nanoseconds), so tmux-fzf-switch can order by last-visit time.
 #
-# Called from the pane-focus-in hook. Window and session use distinct option
-# names because window formats inherit session-scoped user options.
+# Called from the pane-focus-in hook. Pane and session use distinct option
+# names because pane formats inherit session-scoped user options.
 #
-# Usage: tmux-stamp-visit <window_id> <session_name>
+# Usage: tmux-stamp-visit <pane_id> <session_name>
 
-win="$1"
+pane="$1"
 session="$2"
 ts="$(date +%s%N)"
 
-tmux set -w -t "$win" @wvisit "$ts"
-tmux set -t "$session" @svisit "$ts"
+tmux set -p -t "$pane" @pvisit "$ts" \; set -t "$session" @svisit "$ts"

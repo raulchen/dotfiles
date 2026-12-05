@@ -2,12 +2,14 @@
 # fzf-based tmux switcher, in two modes (an alternative to choose-tree):
 #
 #   session  - pick from all sessions and switch the client to it (prefix+C-s).
-#   window   - pick from windows in the current session and select it (prefix+C-w).
+#   pane     - pick from the panes of the current session and go to it
+#              (prefix+C-w). Rows show the pane's own agent flag and its
+#              terminal title, e.g. an agent's session title.
 #
 # In-switcher key binds:
-#   Tab     - toggle between session and window mode (re-execs this script).
-#   ctrl-x  - kill the highlighted session/window, then reload the list.
-#   ctrl-r  - rename the highlighted session/window, then reload the list.
+#   Tab     - toggle between session and pane mode (re-execs this script).
+#   ctrl-x  - kill the highlighted session/pane, then reload the list.
+#   ctrl-r  - rename the highlighted session/the pane's window, then reload.
 
 set -uo pipefail
 
@@ -15,13 +17,15 @@ set -uo pipefail
 # locale.
 agent_logo=$'\xf3\xb0\x9a\xa9'
 
-# Set flag to the ANSI agent flag for "<top state>:<count>", from the options
-# that libexec/agents/tmux-agent-render sets: the logo coloured by the top
-# state (blocked red, done yellow, working cyan), then the count if more than
-# one. Empty without agents.
+# Set flag and color to the agent flag for "<top state>:<count>", from the
+# session or pane options that libexec/agents/tmux-agent-render sets: the logo,
+# then the count if more than one, then a space, as in the status line; and the
+# ANSI colour of the top state (blocked red, done yellow, working cyan). Both
+# empty without agents. The colour is applied after aligning the columns, since
+# column(1) counts escape codes as width.
 agent_flag() {
-  local top="${1%%:*}" count="${1#*:}" color
-  flag=''
+  local top="${1%%:*}" count="${1#*:}"
+  flag='' color=''
   case "$top" in
     blocked) color=31 ;;
     done) color=33 ;;
@@ -29,11 +33,11 @@ agent_flag() {
     *) return ;;
   esac
   [ "$count" -gt 1 ] 2>/dev/null || count=''
-  printf -v flag '\033[%sm%s%s\033[0m' "$color" "$agent_logo" "$count"
+  flag="$agent_logo$count "
 }
 
 # Print the fzf input rows for a mode as <target>\t<display>, where display is
-# the active-row marker + agent flag + the human-readable columns. Shared by the
+# the active-row marker, the agent flag and the human-readable columns. Shared by the
 # initial run and by ctrl-x/ctrl-r's reload (invoked as `$0 --emit <mode>`).
 emit_rows() {
   local mode="$1" current list session rows
@@ -45,30 +49,31 @@ emit_rows() {
       list="$(tmux list-sessions -F \
         '#{?#{@svisit},#{@svisit},0}	#{session_name}	#{@agent_session_top}:#{@agent_session_count}	#{session_name}	#{session_windows} windows	#{pane_title}')"
       ;;
-    window)
+    pane)
       session="$(tmux display-message -p '#{session_name}')"
-      current="$(tmux display-message -p '#{session_name}:#{window_index}')"
-      # <sortkey>\t<target=session:index>\t<agents>\t<index:name>\t<display path>\t<title>
-      list="$(tmux list-windows -t "$session" -F \
-        '#{?#{@wvisit},#{@wvisit},0}	#{session_name}:#{window_index}	#{@agent_top}:#{@agent_count}	#{window_index}:#{window_name}	#{=/-50/…:#{s|^$HOME|~:pane_current_path}}	#{pane_title}')"
+      current="$(tmux display-message -p '#{pane_id}')"
+      # The window as the status line shows it, <index>.<name>, then
+      # ·<pane index> in split windows.
+      # <sortkey>\t<target=pane_id>\t<agents>\t<index.name>\t<·pane>\t<title>
+      list="$(tmux list-panes -s -t "$session" -F \
+        '#{?#{@pvisit},#{@pvisit},0}	#{pane_id}	#{@agent_pane_top}:#{@agent_pane_count}	#{window_index}.#{window_name}	#{?#{>:#{window_panes},1},·#{pane_index}, }	#{pane_title}')"
       ;;
   esac
 
   # Blank out the current target's sort key so it sinks below every other row
-  # (empty string sorts after "0" under reverse sort). The current session/window
+  # (empty string sorts after "0" under reverse sort). The current session/pane
   # is where you already are, so demoting it puts the most-recently-visited
   # *other* target on the top row — fzf's default cursor lands there, making a
-  # bare Enter an alt-tab to the last session/window, with no cursor-position
+  # bare Enter an alt-tab to the last session/pane, with no cursor-position
   # binds needed (which would otherwise fight filtering).
   #
   # Then sort by last-visit time (sort key = field 1, desc) and drop the key.
   # String reverse sort is exact for the equal-width ns timestamps and sinks the
   # never-visited "0" rows to the bottom (and the blanked current row below them).
-  # Finally, per row: mark the active row and prepend its agent flag. The agents
-  # field is "<top>:<count>", never empty, so read's tab splitting can't shift
-  # the fields.
-  # Emitted as <target>\t<display>, so fzf shows only field 2 but keeps the
-  # target in field 1 for the preview and switch.
+  # Finally, per row: prefix the name with the active-row marker and the agent
+  # flag, and keep the flag's colour aside. The agents field is "<top>:<count>"
+  # and the detail at least a space, never empty, so read's tab splitting can't
+  # shift the fields.
   rows="$(printf '%s\n' "$list" \
     | awk -F'\t' -v cur="$current" 'BEGIN { OFS = "\t" } $2 == cur { $1 = "" } { print }' \
     | sort -t$'\t' -k1,1r \
@@ -76,15 +81,26 @@ emit_rows() {
     | while IFS=$'\t' read -r target agents name detail title; do
         [ "$target" = "$current" ] && mark='●' || mark=' '
         agent_flag "$agents"
-        printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
-          "$target" "$mark" "${flag:- }" "$name" "$detail" "${title:- }"
+        printf '%s\t%s\t%s\t%s\t%s\n' \
+          "$target" "${color:-0}" "$mark $flag$name" "$detail" "${title:- }"
       done)"
 
-  # Align only the visible columns, including the coloured agent indicator.
-  # Keep each exact target separate so padding never reaches tmux commands.
+  # Align the visible columns as plain text, then colour each agent flag: its
+  # logo and count. Emitted as <target>\t<display>, so fzf shows only field 2
+  # but keeps the exact target in field 1, unpadded, for the preview and switch.
   paste -d$'\t' \
-    <(printf '%s\n' "$rows" | cut -f1) \
-    <(printf '%s\n' "$rows" | cut -f2- | column -t -s $'\t')
+    <(printf '%s\n' "$rows" | cut -f1,2) \
+    <(printf '%s\n' "$rows" | cut -f3- | column -t -s $'\t') \
+  | awk -F'\t' -v logo="$agent_logo" 'BEGIN { OFS = "\t" }
+      {
+        i = $2 == "0" ? 0 : index($3, logo)
+        if (i) {
+          rest = substr($3, i + length(logo))
+          match(rest, /^[0-9]*/)
+          $3 = substr($3, 1, i - 1) "\033[" $2 "m" logo substr(rest, 1, RLENGTH) "\033[0m" substr(rest, RLENGTH + 1)
+        }
+        print $1, $3
+      }'
 }
 
 # Reload/emit hook: print rows for the given mode and exit. Used by ctrl-x and
@@ -102,7 +118,7 @@ client="$(tmux display-message -p '#{client_name}')"
 case "$mode" in
   session)
     prompt='session> '
-    other='window'
+    other='pane'
     # Refuse to kill the session the client is attached to (killing it would
     # yank the client to another session out from under the popup); ring the
     # bell instead. transform() lets the refusal and the kill emit different
@@ -111,15 +127,15 @@ case "$mode" in
     # Session name is the target itself, so prefill rename with it.
     rename_bind='ctrl-r:execute(tmux command-prompt -I {1} -p "rename session:" "rename-session -t {1} '"'"'%%'"'"'")+reload('"$0"' --emit session)'
     ;;
-  window)
-    prompt='window> '
+  pane)
+    prompt='pane> '
     other='session'
-    kill_bind='ctrl-x:execute-silent(tmux kill-window -t {1})+reload('"$0"' --emit window)'
-    # Target is session:index; prefill rename with the current window name.
-    rename_bind='ctrl-r:execute(tmux command-prompt -I "$(tmux display-message -pt {1} "#{window_name}")" -p "rename window:" "rename-window -t {1} '"'"'%%'"'"'")+reload('"$0"' --emit window)'
+    kill_bind='ctrl-x:execute-silent(tmux kill-pane -t {1})+reload('"$0"' --emit pane)'
+    # Target is the pane id; rename its window, prefilled with the window name.
+    rename_bind='ctrl-r:execute(tmux command-prompt -I "$(tmux display-message -pt {1} "#{window_name}")" -p "rename window:" "rename-window -t {1} '"'"'%%'"'"'")+reload('"$0"' --emit pane)'
     ;;
   *)
-    echo "usage: $0 [session|window]" >&2
+    echo "usage: $0 [session|pane]" >&2
     exit 2
     ;;
 esac

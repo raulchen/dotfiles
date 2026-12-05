@@ -107,6 +107,10 @@ antigen apply
 
 # === plugin configs ===
 
+# oh-my-zsh's terminal title at the prompt (lib/termsupport.zsh): just the
+# directory, not "user@host:" before it.
+ZSH_THEME_TERM_TITLE_IDLE="%~"
+
 # Git segment for the prompt (replaces the oh-my-zsh git-prompt plugin).
 source $DOTFILES/zsh/gitstatus.zsh
 

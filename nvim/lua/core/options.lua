@@ -93,10 +93,12 @@ opt.termguicolors = true
 -- Always show one status line across all windows
 opt.laststatus = 3
 
--- Set the outer terminal title (or tmux pane title) from the focused buffer.
--- Show "nvim · " followed by the focused buffer's terminal title, or the cwd.
+-- Set the outer terminal title (or tmux pane title): the title of the last
+-- focused terminal buffer while it runs, else "nvim <cwd>". Untruncated; the
+-- outer terminal and tmux shorten it as they need.
 opt.title = true
-opt.titlestring = [[nvim · %{empty(get(b:, 'term_title', '')) ? fnamemodify(getcwd(), ':~') : b:term_title}]]
+opt.titlestring = [[%{v:lua.require'core.utils'.title()}]]
+opt.titlelen = 0
 
 -- Always show tabline
 opt.showtabline = 2

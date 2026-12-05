@@ -8,6 +8,22 @@ _G.repeat_last_fn = function()
   end
 end
 
+--- The outer terminal title (or tmux pane title), for 'titlestring': the title
+--- of the last focused terminal buffer (tracked in core/autocmds.lua as
+--- vim.g.title_terminal) while its job runs, else "nvim <cwd>".
+---@return string
+M.title = function()
+  local buf = vim.g.title_terminal
+  if buf and vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == "terminal" then
+    local channel = vim.bo[buf].channel
+    local title = vim.b[buf].term_title
+    if channel > 0 and vim.fn.jobwait({ channel }, 0)[1] == -1 and title and title ~= "" then
+      return title
+    end
+  end
+  return "nvim " .. vim.fn.fnamemodify(vim.fn.getcwd(), ":~")
+end
+
 -- Make the input function dot-repeatable.
 -- Reference: https://gist.github.com/kylechui/a5c1258cd2d86755f97b10fc921315c3
 M.dot_repeatable_fn = function(input_fn)

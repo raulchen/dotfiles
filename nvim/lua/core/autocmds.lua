@@ -2,14 +2,26 @@ local api = vim.api
 
 local general_group = api.nvim_create_augroup('GeneralSettings', { clear = true })
 
-api.nvim_create_autocmd('TermRequest', {
-  desc = 'Refresh the outer terminal title when the focused terminal is renamed',
+api.nvim_create_autocmd({ 'BufEnter', 'TermOpen' }, {
+  desc = 'Track the last focused terminal buffer, for the outer terminal title',
+  group = general_group,
+  callback = function(event)
+    -- TermOpen covers a terminal opened in the current window, whose BufEnter
+    -- fires before it's a terminal.
+    if vim.bo[event.buf].buftype == 'terminal' and event.buf == api.nvim_get_current_buf() then
+      vim.g.title_terminal = event.buf
+    end
+  end,
+})
+
+api.nvim_create_autocmd({ 'TermRequest', 'TermClose' }, {
+  desc = 'Refresh the outer terminal title when the tracked terminal is renamed or exits',
   group = general_group,
   callback = function(event)
     -- OSC 0 and 2 change b:term_title, but only redraw the status line.
-    if not event.data.sequence:match('^\027%][02];') then return end
+    if event.event == 'TermRequest' and not event.data.sequence:match('^\027%][02];') then return end
     vim.schedule(function()
-      if event.buf == api.nvim_get_current_buf() then
+      if event.buf == vim.g.title_terminal then
         -- Reassigning the option forces Neovim to reevaluate its expression.
         vim.o.titlestring = vim.o.titlestring
       end

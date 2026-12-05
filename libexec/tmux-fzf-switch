@@ -124,9 +124,11 @@ case "$mode" in
     ;;
 esac
 
-# --reverse, --preview-window and the common key binds come from
-# FZF_DEFAULT_OPTS; only the popup and switcher-specific options are passed
-# here. --tmux is required: this runs from a run-shell binding without a tty.
+# --reverse and the common key binds come from FZF_DEFAULT_OPTS; only the
+# popup and switcher-specific options are passed here. The preview goes below
+# the list, so the rows, with their agent titles, get the full width; follow
+# shows the bottom of the pane, where its latest output is. --tmux is
+# required: this runs from a run-shell binding without a tty.
 #   Tab    -> re-exec in the other mode.
 #   ctrl-x -> kill highlighted target, then reload (session mode guards self).
 #   ctrl-r -> rename highlighted target, then reload.
@@ -145,7 +147,8 @@ selected="$(
         --bind="$rename_bind" \
         --header='tab: switch mode · ctrl-x: kill · ctrl-r: rename' \
         --prompt="$prompt" \
-        --preview='tmux capture-pane -ep -t {1}'
+        --preview='tmux capture-pane -ep -t {1}' \
+        --preview-window='down,60%,follow'
 )"
 
 # No selection (e.g. Esc) is a normal, silent exit.

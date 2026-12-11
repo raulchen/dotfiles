@@ -149,7 +149,6 @@ local barbar_keys = {
 
 local barbar = {
   'romgrk/barbar.nvim',
-  version = '*',
   event = "VeryLazy",
   dependencies = {
     'nvim-tree/nvim-web-devicons',

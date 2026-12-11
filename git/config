@@ -73,3 +73,10 @@
     path = ~/.config/git/delta.txt
 [include]
     path = ~/.config/git/config.local
+# Use gh's token for GitHub over HTTPS. Empty `helper =` drops other helpers.
+[credential "https://github.com"]
+	helper = 
+	helper = !gh auth git-credential
+[credential "https://gist.github.com"]
+	helper = 
+	helper = !gh auth git-credential

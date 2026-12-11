@@ -137,11 +137,13 @@ vim.api.nvim_create_autocmd("FileType", {
     -- Use vim.schedule to ensure that the autocmd runs after the default
     -- formatoptions are set
     vim.schedule(function()
-      vim.opt_local.formatoptions = vim.opt_local.formatoptions
-          - "t" -- Do not auto-wrap text using textwidth
-          - "c" -- Do not auto-wrap comments using textwidth
-          - "o" -- Do not insert comment leader after hitting o/O
-          + "r" -- Automatically insert the comment leader after hitting Enter
+      vim.opt_local.formatoptions:remove({
+        "t", -- Do not auto-wrap text using textwidth
+        "c", -- Do not auto-wrap comments using textwidth
+        "o", -- Do not insert comment leader after hitting o/O
+      })
+      -- Automatically insert the comment leader after hitting Enter
+      vim.opt_local.formatoptions:append("r")
     end)
   end,
 })

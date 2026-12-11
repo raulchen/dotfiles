@@ -183,7 +183,10 @@ local function setup_lsp_servers()
       settings = server_settings[server],
       restart = 'off',
       root_dir = function(bufnr, cb)
-        local uri = vim.uri_from_bufnr(bufnr)
+        -- vim.uri.from_buf replaced vim.uri_from_bufnr in Nvim 0.13; fall
+        -- back for 0.12.
+        local uri = vim.fn.has('nvim-0.13') == 1 and vim.uri.from_buf(bufnr)
+          or vim.uri_from_bufnr(bufnr)
         -- Disable LSP for non-file buffers.
         if not uri:match('^file://') then
           return

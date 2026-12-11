@@ -176,7 +176,7 @@ opt.wrap = true
 -- Show line wrap indicator
 opt.showbreak = '↪ '
 
-opt.diffopt = vim.list_extend(opt.diffopt:get(), {
+opt.diffopt:append({
   -- Use histogram algorithm and line matching for more accurate diffs.
   "algorithm:histogram",
   "linematch:60",

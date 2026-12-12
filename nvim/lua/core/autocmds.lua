@@ -59,7 +59,9 @@ vim.api.nvim_create_autocmd("TextYankPost", {
   desc = "Highlight on yank",
   group = general_group,
   callback = function()
-    vim.highlight.on_yank({ higroup = "CurSearch", timeout = 300 })
+    -- 0.13 renamed on_yank to hl_op and deprecated the old name.
+    local hl_op = vim.hl.hl_op or vim.hl.on_yank
+    hl_op({ higroup = "CurSearch", timeout = 300 })
   end,
 })
 

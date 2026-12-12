@@ -601,7 +601,7 @@ return {
             vim.cmd(state and "colorscheme onedark" or "colorscheme onelight")
             -- laststatus gets reset when changing colorscheme,
             -- set it to 3 again
-            vim.opt.laststatus = 3
+            vim.o.laststatus = 3
           end,
         }):map("<leader>uA") -- A for Appearance
       end,

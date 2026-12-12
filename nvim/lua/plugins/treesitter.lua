@@ -33,10 +33,10 @@ local function setup_treesitter_filetype_features(buf)
   vim.bo[buf].indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
   -- Compute folds from syntax tree structure.
   vim.api.nvim_buf_call(buf, function()
-    vim.opt_local.foldmethod = "expr"
-    vim.opt_local.foldexpr = "v:lua.vim.treesitter.foldexpr()"
+    vim.wo[0][0].foldmethod = "expr"
+    vim.wo[0][0].foldexpr = "v:lua.vim.treesitter.foldexpr()"
     -- Keep folds expanded by default; folding is available on demand.
-    vim.opt_local.foldenable = false
+    vim.wo[0][0].foldenable = false
   end)
 end
 

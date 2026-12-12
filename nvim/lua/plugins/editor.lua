@@ -202,6 +202,20 @@ local mini_files = {
   },
   config = function(_, opts)
     require("mini.files").setup(opts)
+    -- Inside the explorer, the focused folder is the context directory, so
+    -- pickers opened from it search there.
+    require("util.context_cwd").register({
+      dir = function()
+        if vim.bo.filetype ~= "minifiles" then
+          return nil
+        end
+        local state = MiniFiles.get_explorer_state()
+        return state and state.branch[state.depth_focus]
+      end,
+      -- The explorer closes itself when it loses focus, moving focus back to
+      -- its target window, which would also close a window opened over it.
+      leave = function() MiniFiles.close() end,
+    })
     vim.api.nvim_create_autocmd("User", {
       group = vim.api.nvim_create_augroup("MiniFilesCenter", { clear = true }),
       pattern = "MiniFilesWindowUpdate",

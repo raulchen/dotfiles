@@ -1,3 +1,5 @@
+local context_cwd = require("util.context_cwd")
+
 local snacks_keys = {}
 
 -- snacks.picker configurations --
@@ -25,6 +27,7 @@ end
 
 local function picker_smart_files(opts)
   opts = opts or {}
+  opts.cwd = opts.cwd or context_cwd.get({ leave = true })
   if not opts.cwd then
     local callback = function(dir)
       opts.cwd = dir
@@ -106,7 +109,10 @@ end
 
 local function picker_grep(opts)
   opts = opts or {}
-  if not opts.dirs then
+  if not opts.dirs and not opts.cwd then
+    opts.cwd = context_cwd.get({ leave = true })
+  end
+  if not opts.dirs and not opts.cwd then
     local callback = function(dir)
       opts.dirs = { dir }
       picker_grep(opts)
@@ -120,7 +126,10 @@ end
 
 local function picker_grep_word(opts)
   opts = opts or {}
-  if not opts.dirs then
+  if not opts.dirs and not opts.cwd then
+    opts.cwd = context_cwd.get({ leave = true })
+  end
+  if not opts.dirs and not opts.cwd then
     local callback = function(dir)
       opts.dirs = { dir }
       picker_grep_word(opts)
@@ -202,6 +211,7 @@ local function picker_dirs(opts)
     opts.hidden = false
   end
   local search_dir
+  opts.cwd = opts.cwd or context_cwd.get({ leave = true })
   if not opts.cwd then
     local callback = function(dir)
       opts.cwd = dir

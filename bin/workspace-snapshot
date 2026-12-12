@@ -7,10 +7,15 @@ their layouts, and each pane's directory and what runs in it:
           the coding agents it shows in sidekick terminals
   agent   a Claude Code or Codex session run directly in the pane
   shell   anything else; other programs aren't rerun, so save warns about them
-It refuses while any nvim has unsaved buffers, unless --force, and warns about
-agents mid-turn or blocked on you, agents no nvim shows (skipped), and
-non-sidekick nvim terminals with a running job (not restored). Agent sessions
-come from agent-sessions --json.
+A pane's directory is its shell's, not nvim's after :cd or :tcd. sidekick
+resumes the agents in nvim's current directory once the session loads, so
+an nvim whose current directory isn't its agents', e.g. a :tcd tab is current,
+restores without its buffers, and its agents resume in the pane's directory.
+(Loading the session after the agents start closes their windows.)
+save refuses while any nvim has unsaved buffers, unless --force, and warns
+about agents mid-turn or blocked on you, agents no nvim shows (skipped),
+agents that would resume elsewhere, and non-sidekick nvim terminals with a
+running job (not restored). Agent sessions come from agent-sessions --json.
 
 restore runs outside tmux. It starts the tmux server if needed, recreates the
 sessions detached, types each pane's command into its shell (so the shell
@@ -193,8 +198,10 @@ def save(args):
             "width": int(row["window_width"]), "height": int(row["window_height"]),
             "layout": row["window_layout"], "panes": [],
         })
-        pane = {"index": int(row["pane_index"]), "active": row["pane_active"] == "1",
-                "cwd": row["pane_current_path"].removesuffix(" (deleted)"), "kind": "shell"}
+        # The pane's shell's directory: pane_current_path is its foreground
+        # program's, e.g. nvim's after :cd or :tcd.
+        cwd = proc_cwd(row["pane_pid"]) or row["pane_current_path"].removesuffix(" (deleted)")
+        pane = {"index": int(row["pane_index"]), "active": row["pane_active"] == "1", "cwd": cwd, "kind": "shell"}
         window["panes"].append(pane)
         where = f"{row['session_name']}:{row['window_index']}.{row['pane_index']}"
 
@@ -208,21 +215,29 @@ def save(args):
             pane.update(kind="agent", agent=a["agent"], id=a["id"], cwd=a["cwd"])
         elif command == "nvim":
             pane.update(kind="nvim", agents=[{k: a[k] for k in ("agent", "id", "cwd")} for a in mine])
-            pane["cwd"] = proc_cwd(fg) or pane["cwd"]
             nvim = nvim_socket(fg)
             info = nvim and nvim_eval(nvim, NVIM_INSPECT)
+            with_session = False
             if not info:
                 warn(f"{where}: couldn't reach its nvim; it restores without its buffers")
             else:
-                pane["cwd"] = info["cwd"] or pane["cwd"]  # nvim reports "" for a deleted directory.
-                nvims.append((where, pane, nvim))
                 problems += [f"{where}: unsaved {name}" for name in info["modified"]]
                 for name in info["terminals"]:
                     warn(f"{where}: nvim terminal {name} has a running job; it isn't restored")
-            for a in pane["agents"]:
-                if a["cwd"] != pane["cwd"]:
-                    warn(f"{where}: {a['agent']} {a['id']} runs in {short_path(a['cwd'])}, but sidekick resumes it"
-                         f" in nvim's directory {short_path(pane['cwd'])}")
+                # sidekick resumes the agents in nvim's current directory once
+                # its session loads; nvim reports "" for a deleted directory.
+                with_session = all(a["cwd"] == info["cwd"] for a in pane["agents"])
+                if with_session:
+                    nvims.append((where, pane, nvim))
+                else:
+                    warn(f"{where}: nvim's current directory {short_path(info['cwd'])} isn't its agents'"
+                         " (a :tcd tab?); it restores without its buffers")
+            # Without its session, nvim and its agents start in the pane's directory.
+            if not with_session:
+                for a in pane["agents"]:
+                    if a["cwd"] != pane["cwd"]:
+                        warn(f"{where}: {a['agent']} {a['id']} runs in {short_path(a['cwd'])}, but sidekick"
+                             f" resumes it in the pane's directory {short_path(pane['cwd'])}")
         elif fg > 0 and fg not in (int(row["pane_pid"]), os.getpgrp()) and command not in SHELLS:
             pane["was"] = shlex.join(argv)
             warn(f"{where} runs `{shlex.join(argv)[:80]}`; it restores as a shell in {short_path(pane['cwd'])}")
@@ -374,16 +389,20 @@ def restore(args):
             for p, target in zip(w["panes"], panes):
                 if not os.path.isdir(p["cwd"]):
                     warn(f"{short_path(p['cwd'])} no longer exists; using ~")
-                command = pane_command(p, snapshot, not args.no_nvim_session)
+                with_session = p.get("session") and not args.no_nvim_session
+                command = pane_command(p, snapshot, with_session)
                 agents = p.get("agents", [])
+                # With its session, nvim starts the agents in their own
+                # directory (save checked); without, in the pane's.
+                agent_dir = agents[0]["cwd"] if agents and with_session else p["cwd"]
                 if agents:
-                    wait_for_agents(p["cwd"])
+                    wait_for_agents(agent_dir)
                 if command:
                     run("send-keys", "-t", target, "-l", command)
                     run("send-keys", "-t", target, "Enter")
                 if agents:
                     expected += len(agents)
-                    agent_dirs.add(p["cwd"])
+                    agent_dirs.add(agent_dir)
                 if p["active"]:
                     run("select-pane", "-t", target)
             if w["active"]:

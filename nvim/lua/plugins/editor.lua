@@ -12,6 +12,9 @@ local which_key = {
     ---@diagnostic disable-next-line: missing-fields
     wk.setup({
       preset = "modern",
+      -- Let z= reach the built-in spell suggestions, which open in the
+      -- vim.ui.select picker on Nvim 0.13.
+      plugins = { spelling = { enabled = false } },
     })
     wk.add({
       { "<leader>a", group = "ai" },

@@ -253,72 +253,9 @@ local render_markdown = {
   config = config_render_markdown,
 }
 
----@type LazySpec
-local yazi = {
-  "mikavilpas/yazi.nvim",
-  version = "*",
-  event = "VeryLazy",
-  dependencies = {
-    { "nvim-lua/plenary.nvim", lazy = true },
-  },
-  keys = {
-    {
-      "<leader>uf",
-      "<cmd>Yazi<cr>",
-      desc = "Open yazi at the current file",
-    },
-    {
-      "<leader>uF",
-      function()
-        ---@diagnostic disable-next-line: undefined-field
-        local cwd = vim.uv.cwd() .. "/"
-        vim.ui.input({
-          prompt = "Toggle Yazi: ",
-          default = cwd,
-          completion = "dir",
-        }, function(dir)
-          if not dir then
-            return
-          end
-          require("yazi").yazi({}, dir)
-        end)
-      end,
-      desc = "Open Yazi on selected dir",
-    },
-  },
-  ---@type YaziConfig | {}
-  opts = {
-    open_for_directories = true,
-    open_multiple_tabs = true,
-    keymaps = {
-      show_help = "<c-h>",
-      open_file_in_vertical_split = "<c-v>",
-      open_file_in_horizontal_split = "<c-x>",
-      open_file_in_tab = "<c-t>",
-      grep_in_directory = "<c-s>",
-      replace_in_directory = "<c-g>",
-      cycle_open_buffers = "<c-w>",
-      copy_relative_path_to_selected_files = "<c-y>",
-      send_to_quickfix_list = "<c-q>",
-      change_working_directory = "<c-\\>",
-      open_and_pick_window = "<c-o>",
-    },
-    floating_window_scaling_factor = 0.95,
-    integrations = {
-      grep_in_directory = "snacks.picker",
-      grep_in_selected_files = "snacks.picker",
-      picker_add_copy_relative_path_action = "snacks.picker",
-    },
-  },
-  init = function()
-    vim.g.loaded_netrwPlugin = 1
-  end,
-}
-
 return {
   lualine,
   barbar,
   noice,
   render_markdown,
-  yazi,
 }

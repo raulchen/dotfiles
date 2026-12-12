@@ -142,6 +142,74 @@ local mini_ai = {
   end,
 }
 
+-- Center the mini.files windows as a group, all at the same height.
+-- mini.files lays them out left to right from the editor's left edge and
+-- fires MiniFilesWindowUpdate after each refresh, so recompute every
+-- position from the window order instead of shifting the current ones.
+local function center_mini_files()
+  local state = MiniFiles.get_explorer_state()
+  if not state then
+    return
+  end
+  local wins = {}
+  local total_width = 0
+  for _, win in ipairs(state.windows) do
+    if vim.api.nvim_win_is_valid(win.win_id) then
+      table.insert(wins, win.win_id)
+      -- Add 2 for the left and right borders.
+      total_width = total_width + vim.api.nvim_win_get_width(win.win_id) + 2
+    end
+  end
+  local height = math.floor(vim.o.lines * 0.7)
+  local row = math.floor((vim.o.lines - height) / 2) - 1
+  local col = math.floor((vim.o.columns - total_width) / 2)
+  for _, win in ipairs(wins) do
+    local config = vim.api.nvim_win_get_config(win)
+    config.row, config.col, config.height = row, col, height
+    vim.api.nvim_win_set_config(win, config)
+    col = col + config.width + 2
+  end
+end
+
+local mini_files = {
+  'echasnovski/mini.files',
+  -- Load at startup so `nvim <dir>` opens in the explorer.
+  lazy = false,
+  keys = {
+    {
+      "<leader>uf",
+      function()
+        local path = vim.api.nvim_buf_get_name(0)
+        require("mini.files").open(vim.uv.fs_stat(path) and path or nil)
+      end,
+      desc = "Open file explorer at the current file",
+    },
+    {
+      "<leader>uF",
+      function() require("mini.files").open() end,
+      desc = "Open file explorer at the working directory",
+    },
+  },
+  opts = {
+    options = {
+      -- Move deleted entries to mini.files' trash instead of deleting them.
+      permanent_delete = false,
+    },
+    windows = {
+      preview = true,
+      width_preview = 60,
+    },
+  },
+  config = function(_, opts)
+    require("mini.files").setup(opts)
+    vim.api.nvim_create_autocmd("User", {
+      group = vim.api.nvim_create_augroup("MiniFilesCenter", { clear = true }),
+      pattern = "MiniFilesWindowUpdate",
+      callback = center_mini_files,
+    })
+  end,
+}
+
 return {
   vim_sleuth,
   which_key,
@@ -150,4 +218,5 @@ return {
   mini_splitjoin,
   mini_surround,
   mini_ai,
+  mini_files,
 }

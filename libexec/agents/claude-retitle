@@ -76,6 +76,13 @@ latest_custom_title() {
   jq -r 'select(.type == "custom-title") | .customTitle // empty' "$1" 2>/dev/null | tail -n 1
 }
 
+# Whether a custom title is one the user set with /rename or --name: it is set,
+# and this script never saved it for any session. A retitled session's title
+# can show up in another session, because /clear carries it into the new one.
+is_user_title() {
+  [[ -n $1 ]] && ! grep -Fxqs -- "$1" "$state_dir"/*.saved
+}
+
 # Save a title to the session's transcript, as /rename would.
 save_title() {
   command -v uv >/dev/null || return 1
@@ -107,7 +114,8 @@ case "$mode" in
     session_id=$2 transcript=$3
     title=$(generate_title "$transcript") || exit 0
     # Keep a title the user set with /rename or --name.
-    [[ -z $(latest_custom_title "$transcript") ]] || exit 0
+    ! is_user_title "$(latest_custom_title "$transcript")" || exit 0
+    printf '%s\n' "$title" > "$state_dir/$session_id.saved"
     printf '%s\n' "$title" > "$state_dir/$session_id.title.tmp" &&
       mv "$state_dir/$session_id.title.tmp" "$state_dir/$session_id.title"
     save_title "$session_id" "$title"
@@ -118,10 +126,9 @@ case "$mode" in
     [[ -f "$title_file" ]] || exit 0
     title=$(<"$title_file")
     rm -f "$title_file"
-    # Keep a title the user set since: the latest custom title is ours, or none
-    # if saving it failed.
-    latest=$(latest_custom_title "$transcript")
-    [[ -z $latest || $latest == "$title" ]] || exit 0
+    # Keep a title the user set since. Otherwise the latest custom title is
+    # ours, an inherited one, or none if saving ours failed.
+    ! is_user_title "$(latest_custom_title "$transcript")" || exit 0
     jq -nc --arg title "$title" \
       '{hookSpecificOutput: {hookEventName: "UserPromptSubmit", sessionTitle: $title}}'
     ;;

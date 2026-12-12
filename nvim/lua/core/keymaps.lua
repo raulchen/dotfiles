@@ -2,6 +2,7 @@ local map = vim.keymap.set
 local utils = require("core.utils")
 local win_picker = require("core.window_picker")
 local ts_yank = require("core.treesitter")
+local context_cwd = require("util.context_cwd")
 
 -- Leader configuration
 vim.g.mapleader = ' '
@@ -235,7 +236,7 @@ map({ 'n' }, '<leader>yf', function()
 end, { desc = 'Yank buffer filename' })
 
 map({ 'n' }, '<leader>yd', function()
-  utils.yank_to_register(vim.fn.expand("%:p:h"))
+  utils.yank_to_register(context_cwd.buffer_dir())
 end, { desc = 'Yank buffer directory' })
 
 map({ 'n' }, '<leader>yl', function()
@@ -295,7 +296,7 @@ map('c', '<C-N>', '<Down>', { desc = 'Next command' })
 map('c', '<C-P>', '<Up>', { desc = 'Previous command' })
 map('c', '<Esc><C-B>', '<S-Left>', { desc = 'Back one word' })
 map('c', '<Esc><C-F>', '<S-Right>', { desc = 'Forward one word' })
-map('c', '<c-x><c-d>', '<C-R>=expand("%:p:h")."/"<cr>', { desc = 'Insert directory path' })
+map('c', '<c-x><c-d>', [[<C-R>=v:lua.require'util.context_cwd'.buffer_dir()."/"<cr>]], { desc = 'Insert directory path' })
 map('c', '<c-x><c-f>', '<C-R>=expand("%:p")<cr>', { desc = 'Insert file path' })
 
 -- Terminal Mappings

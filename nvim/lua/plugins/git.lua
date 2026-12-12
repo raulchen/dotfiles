@@ -372,9 +372,8 @@ local function reload_diff()
   end
 end
 
-local function open_worktree_diff(local_side)
-  local bufname = vim.api.nvim_buf_get_name(0)
-  local cwd = bufname ~= "" and vim.fs.dirname(bufname) or vim.fn.getcwd()
+-- `cwd` is a directory in the worktree to compare from.
+local function open_worktree_diff(local_side, cwd)
   local toplevel = vim.system({
     "git", "-C", cwd, "rev-parse", "--show-toplevel",
   }, { text = true }):wait()
@@ -607,6 +606,9 @@ end
 -- and stack options then diff; without one they use the cwd.
 local function open_diffview(wt)
   local dir = wt and wt.path or vim.fn.getcwd()
+  -- Read before the menu opens: the worktree options compare the worktree of
+  -- the current buffer or file explorer folder, which the menu replaces.
+  local buffer_dir = require("util.context_cwd").buffer_dir({ leave = true })
 
   -- Define the diff options with their corresponding action functions
   local diff_options = {
@@ -628,11 +630,11 @@ local function open_diffview(wt)
     },
     {
       name = "Compare worktree (current local)",
-      action = function() open_worktree_diff("current") end,
+      action = function() open_worktree_diff("current", buffer_dir) end,
     },
     {
       name = "Compare worktree (other local)",
-      action = function() open_worktree_diff("other") end,
+      action = function() open_worktree_diff("other", buffer_dir) end,
     },
     {
       name = "Pick a commit",

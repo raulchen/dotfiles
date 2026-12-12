@@ -35,4 +35,12 @@ function M.get(opts)
   end
 end
 
+--- The context directory, else the current buffer's directory (the cwd for
+--- a buffer without a name).
+---@param opts? { leave?: boolean } See `get()`.
+---@return string
+function M.buffer_dir(opts)
+  return M.get(opts) or vim.fn.expand("%:p:h")
+end
+
 return M

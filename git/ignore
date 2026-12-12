@@ -19,6 +19,15 @@ AGENTS.local.md
 AGENTS.override.md
 temp-agent-files/
 
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 # pyenv version file
 .python-version
 

@@ -4,6 +4,61 @@ local vim_sleuth = {
 }
 
 
+-- Opens a picker over every mapping under the which-key popup's current group,
+-- labelled as the popup labels them, and runs the chosen key sequence.
+---@param state wk.State
+local function which_key_search(state)
+  local View = require("which-key.view")
+  local root = state.node
+
+  -- Match the popup's local/global filter (e.g. `show({ global = false })`).
+  local function filter(node)
+    local l, g = state.filter["local"] ~= false, state.filter.global ~= false
+    if l and g then
+      return true
+    end
+    local is_local = node:is_local()
+    return (l and is_local) or (g and not is_local)
+  end
+
+  ---@type wk.Item[]
+  local items = {}
+  for _, child in ipairs(root:children()) do
+    View.expand(root, child, function() return true end, filter, items)
+  end
+  if #items == 0 then
+    return
+  end
+
+  local width = 0
+  for _, item in ipairs(items) do
+    width = math.max(width, vim.api.nvim_strwidth(item.key))
+  end
+
+  vim.ui.select(items, {
+    prompt = "Which-key " .. View.replace("key", root.keys),
+    ---@param item wk.Item
+    format_item = function(item)
+      -- Group names between the popup's group and the mapping, e.g. "git".
+      local trail = {}
+      local parent = item.node.parent
+      while parent and parent ~= root do
+        if parent.desc then
+          table.insert(trail, 1, parent.desc .. " > ")
+        end
+        parent = parent.parent
+      end
+      local key = item.key .. (" "):rep(width - vim.api.nvim_strwidth(item.key))
+      local icon = item.icon ~= "" and item.icon .. " " or ""
+      return key .. "  " .. icon .. table.concat(trail) .. item.desc
+    end,
+  }, function(item)
+    if item then
+      vim.api.nvim_feedkeys(vim.keycode(item.node.keys), "mt", false)
+    end
+  end)
+end
+
 local which_key = {
   "folke/which-key.nvim",
   event = "VeryLazy",
@@ -16,6 +71,24 @@ local which_key = {
       -- vim.ui.select picker on Nvim 0.13.
       plugins = { spelling = { enabled = false } },
     })
+
+    -- <C-f> in the normal-mode popup closes it and searches the current group
+    -- with which_key_search(), unless the group maps <C-f> itself. Returning
+    -- nil from check() ends which-key's key loop without feeding any keys.
+    -- PLUGIN-PATCH(which-key): wraps the internal state.check() to add a
+    -- popup action; drop if upstream adds popup search
+    -- (https://github.com/folke/which-key.nvim/issues/1052).
+    local State = require("which-key.state")
+    local check = State.check
+    local search_key = vim.fn.keytrans(vim.keycode("<C-f>"))
+    State.check = function(state, key)
+      if key == search_key and state.mode.mode == "n"
+          and not state.node:find(key, { expand = true }) then
+        vim.schedule(function() which_key_search(state) end)
+        return
+      end
+      return check(state, key)
+    end
     wk.add({
       { "<leader>a", group = "ai" },
       { "<leader>b", group = "buffers" },

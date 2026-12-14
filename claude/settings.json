@@ -124,5 +124,6 @@
   "remoteControlAtStartup": true,
   "agentPushNotifEnabled": true,
   "skipAutoPermissionPrompt": true,
-  "idleCompaction": false
+  "idleCompaction": false,
+  "cleanupPeriodDays": 90
 }

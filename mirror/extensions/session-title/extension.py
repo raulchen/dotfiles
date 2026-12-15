@@ -1,4 +1,8 @@
-"""Show the session title in the Mirror TUI and auto-retitle after the first turn."""
+"""Show the session title in the Mirror TUI and terminal title, and retitle turn 1.
+
+Set `"terminal_title": false` in ~/.mirror/config.json so Mirror's built-in
+workspace title (`Mirror · <folder>`) does not overwrite the session title.
+"""
 
 from __future__ import annotations
 
@@ -7,11 +11,14 @@ import contextlib
 import dataclasses
 import os
 import pathlib
+import re
 import sqlite3
 from collections.abc import Sequence
 from typing import override
 
+from prompt_toolkit.application import current as pt_current
 from prompt_toolkit.layout import containers, controls
+from prompt_toolkit.output import vt100
 
 from mirror.cli import actions, commands, effects, extension, state
 
@@ -56,6 +63,12 @@ def _truncate(text: str, width: int) -> str:
   return text if len(text) <= width else text[: max(1, width - 1)] + '…'
 
 
+def _clean_terminal_title(text: str, max_len: int = 80) -> str:
+  cleaned = re.sub(r'[\x00-\x1f\x7f]', ' ', text)
+  cleaned = ' '.join(cleaned.split())
+  return _truncate(cleaned, max_len) if cleaned else ''
+
+
 @dataclasses.dataclass(frozen=True)
 class TitleState:
   """Cached session title for one workspace."""
@@ -96,6 +109,7 @@ class SessionTitleExtension(extension.Extension[TitleState, _Effect, None]):
   def __init__(self) -> None:
     self._script = _retitle_script()
     self._retitle_tasks: dict[str, asyncio.Task[None]] = {}
+    self._terminal_title: str | None = None
 
   @classmethod
   @override
@@ -143,10 +157,12 @@ class SessionTitleExtension(extension.Extension[TitleState, _Effect, None]):
   async def on_foreground(self, context: extension.Context) -> None:
     sid = context.get_state().session.conversation_id
     if not sid:
+      self._set_terminal_title(f'Mirror · {context.workspace.cwd.name}')
       return
     title = await asyncio.to_thread(_read_title, sid)
     if title:
       self.dispatch(context, _TitleLoaded(sid, title))
+    self._set_terminal_title(title or f'Mirror · {context.workspace.cwd.name}')
 
   @override
   async def on_unload(self, context: None) -> None:
@@ -157,6 +173,7 @@ class SessionTitleExtension(extension.Extension[TitleState, _Effect, None]):
       task.cancel()
     if tasks:
       await asyncio.gather(*tasks, return_exceptions=True)
+    self._clear_terminal_title()
 
   @override
   def reduce(
@@ -200,6 +217,8 @@ class SessionTitleExtension(extension.Extension[TitleState, _Effect, None]):
       saved = await self._run_retitle('--set-title', effect.title, effect.session_id)
       if saved:
         self.dispatch(context, _TitleLoaded(effect.session_id, saved))
+        if context.get_state().lifecycle.active:
+          self._set_terminal_title(saved)
         context.dispatch(
           actions.ShowText(f'Session title: {saved}', style='ui.muted')
         )
@@ -212,6 +231,8 @@ class SessionTitleExtension(extension.Extension[TitleState, _Effect, None]):
     title = await asyncio.to_thread(_read_title, effect.session_id)
     if title:
       self.dispatch(context, _TitleLoaded(effect.session_id, title))
+    if context.get_state().lifecycle.active:
+      self._set_terminal_title(title or f'Mirror · {context.workspace.cwd.name}')
     if effect.retitle and effect.session_id not in self._retitle_tasks:
       task = asyncio.get_running_loop().create_task(
         self._retitle_in_background(context, effect.session_id)
@@ -225,6 +246,36 @@ class SessionTitleExtension(extension.Extension[TitleState, _Effect, None]):
     new_title = await self._run_retitle('generate', session_id, '--inline')
     if new_title:
       self.dispatch(context, _TitleLoaded(session_id, new_title))
+      current = context.get_state()
+      if current.lifecycle.active and current.session.conversation_id == session_id:
+        self._set_terminal_title(new_title)
+
+  def _set_terminal_title(self, raw: str) -> None:
+    value = _clean_terminal_title(raw)
+    if not value or value == self._terminal_title:
+      return
+    app = pt_current.get_app_or_none()
+    if app is None:
+      return
+    output = app.output
+    if isinstance(output, vt100.Vt100_Output) and output.term == 'dumb':
+      return
+    output.set_title(value)
+    output.flush()
+    self._terminal_title = value
+
+  def _clear_terminal_title(self) -> None:
+    if self._terminal_title is None:
+      return
+    self._terminal_title = None
+    app = pt_current.get_app_or_none()
+    if app is None:
+      return
+    output = app.output
+    if isinstance(output, vt100.Vt100_Output) and output.term == 'dumb':
+      return
+    output.clear_title()
+    output.flush()
 
   async def _run_retitle(self, *args: str) -> str:
     if not os.access(self._script, os.X_OK):
@@ -266,7 +317,11 @@ class SessionTitleExtension(extension.Extension[TitleState, _Effect, None]):
     global_state: state.State,
     extension_state: TitleState,
   ) -> containers.AnyContainer | None:
-    if global_state.session.pending_switch is not None or not extension_state.title:
+    if global_state.session.pending_switch is not None:
+      return None
+    if global_state.lifecycle.active and extension_state.title:
+      self._set_terminal_title(extension_state.title)
+    if not extension_state.title:
       return None
     max_width = min(60, max(20, global_state.layout.columns // 3))
     text = _truncate(extension_state.title, max_width)

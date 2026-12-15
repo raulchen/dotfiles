@@ -39,10 +39,6 @@ type _EditOp = Literal[
   'kill_to_start',
   'kill_to_end',
   'char_right',
-  'word_left',
-  'word_right',
-  'kill_word_right',
-  'kill_word_left',
   'history_up',
   'history_down',
 ]
@@ -88,14 +84,6 @@ def _apply_edit(op: _EditOp) -> None:
     buf.cursor_position += buf.document.get_end_of_line_position()
   elif op == 'char_right':
     buf.cursor_right(count=1)
-  elif op == 'word_left':
-    pos = buf.document.find_previous_word_beginning()
-    if pos:
-      buf.cursor_position += pos
-  elif op == 'word_right':
-    pos = buf.document.find_next_word_ending()
-    if pos:
-      buf.cursor_position += pos
   elif op == 'kill_to_start':
     before = -buf.document.get_start_of_line_position(after_whitespace=False)
     deleted = buf.delete_before_cursor(count=before if before > 0 else 1)
@@ -106,18 +94,6 @@ def _apply_edit(op: _EditOp) -> None:
     deleted = buf.delete(count=after if after > 0 else 1)
     if deleted:
       app.clipboard.set_data(ClipboardData(deleted))
-  elif op == 'kill_word_right':
-    after = buf.document.find_next_word_ending() or 0
-    if after > 0:
-      deleted = buf.delete(count=after)
-      if deleted:
-        app.clipboard.set_data(ClipboardData(deleted))
-  elif op == 'kill_word_left':
-    before = -(buf.document.find_previous_word_beginning() or 0)
-    if before > 0:
-      deleted = buf.delete_before_cursor(count=before)
-      if deleted:
-        app.clipboard.set_data(ClipboardData(deleted))
   elif op == 'history_up':
     buf.auto_up(count=1)
   elif op == 'history_down':
@@ -211,25 +187,19 @@ class VimKeysExtension(extension.Extension[None, _Effect, None]):
         actions.RoutedExtensionAction(self.id(), _MenuOrEdit(1, 'history_down')),
         filter=filters.vi_insert_mode,
       ),
+      # Any active Escape-prefixed chord makes prompt_toolkit wait timeoutlen
+      # (1.0s) after bare Escape before switching from INSERT to NORMAL mode.
+      # Scope Mirror's built-in Alt+Home/Alt+End out of Vi mode (gg/G replace
+      # them in NORMAL mode).
       keymap.Binding(
-        ('escape', 'b'),
-        actions.RoutedExtensionAction(self.id(), _Edit('word_left')),
-        filter=filters.vi_insert_mode,
+        ('escape', 'home'),
+        actions.NavigateHistory('oldest'),
+        filter=~filters.vi_mode,
       ),
       keymap.Binding(
-        ('escape', 'f'),
-        actions.RoutedExtensionAction(self.id(), _Edit('word_right')),
-        filter=filters.vi_insert_mode,
-      ),
-      keymap.Binding(
-        ('escape', 'd'),
-        actions.RoutedExtensionAction(self.id(), _Edit('kill_word_right')),
-        filter=filters.vi_insert_mode,
-      ),
-      keymap.Binding(
-        ('escape', 'backspace'),
-        actions.RoutedExtensionAction(self.id(), _Edit('kill_word_left')),
-        filter=filters.vi_insert_mode,
+        ('escape', 'end'),
+        actions.NavigateHistory('latest'),
+        filter=~filters.vi_mode,
       ),
       # Readline shortcut to open the draft prompt in $EDITOR (alongside C-g).
       keymap.Binding(('c-x', 'c-e'), actions.ComposerEditExternally()),

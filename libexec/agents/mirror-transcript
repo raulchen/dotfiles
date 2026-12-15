@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Read Mirror transcripts from $MIRROR_STATE_DB (default ~/.mirror/state.db).
+
+Used by nvim/lua/util/agent_transcript/mirror.lua, since Neovim Lua has no
+built-in SQLite driver and Mirror stores entries as protobuf AgentMessage blobs
+in one shared database.
+
+Subcommands:
+  resolve <cwd> [session_id]       Print JSON metadata for session_id, or the
+                                   newest non-empty session in cwd.
+  sig <session_id>                 Print "<session_id>:<count>:<max_seq>" if
+                                   the session has renderable entries, else "".
+  dump <session_id> [windows=1]    Print JSON lines for the current context
+                                   window plus `windows` preceding windows.
+"""
+
+import json
+import os
+import sqlite3
+import sys
+
+
+def db_path():
+    return os.environ.get("MIRROR_STATE_DB") or os.path.expanduser("~/.mirror/state.db")
+
+
+def _pb_varint(data, i):
+    result = shift = 0
+    while i < len(data):
+        b = data[i]
+        i += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, i
+        shift += 7
+    raise ValueError("truncated protobuf varint")
+
+
+def pb_fields(data):
+    """Yield (field_number, wire_type, value) from a protobuf wire message."""
+    i, n = 0, len(data)
+    while i < n:
+        tag, i = _pb_varint(data, i)
+        field, wire = tag >> 3, tag & 7
+        if wire == 0:
+            val, i = _pb_varint(data, i)
+        elif wire == 1:
+            if i + 8 > n:
+                raise ValueError("truncated protobuf fixed64")
+            val, i = data[i : i + 8], i + 8
+        elif wire == 2:
+            length, i = _pb_varint(data, i)
+            if i + length > n:
+                raise ValueError("truncated protobuf bytes")
+            val, i = data[i : i + length], i + length
+        elif wire == 5:
+            if i + 4 > n:
+                raise ValueError("truncated protobuf fixed32")
+            val, i = data[i : i + 4], i + 4
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire}")
+        yield field, wire, val
+
+
+def _text(raw):
+    return raw.decode("utf-8", errors="replace")
+
+
+def decode_entry(blob):
+    """Decode one AgentMessage blob into a renderable dict, or None."""
+    chat = context_window = task_result = None
+    for field, wire, val in pb_fields(blob):
+        if wire != 2:
+            continue
+        if field == 4:  # AgentMessage.chat
+            chat = val
+        elif field == 9:  # AgentMessage.task_result
+            task_result = val
+        elif field == 11:  # AgentMessage.context_window
+            context_window = val
+
+    if context_window is not None:
+        compaction = None
+        for field, wire, val in pb_fields(context_window):
+            if field == 3 and wire == 2:  # ContextWindowRecord.compaction
+                compaction = val
+                break
+        if compaction is None:
+            return None
+        summary = ""
+        for field, wire, val in pb_fields(compaction):
+            if field == 4 and wire == 2:  # Compaction.summary
+                summary = _text(val)
+                break
+        if summary:
+            return {"kind": "compaction", "summary": summary}
+        return None
+
+    if task_result is not None:
+        tool_name = content = ""
+        for field, wire, val in pb_fields(task_result):
+            if wire != 2:
+                continue
+            if field == 2:  # TaskResultRecord.tool_name
+                tool_name = _text(val)
+            elif field == 3:  # TaskResultRecord.content
+                content = _text(val)
+        if content:
+            return {"kind": "task_result", "name": tool_name, "content": content}
+        return None
+
+    if chat is None:
+        return None
+
+    user = assistant = tool = None
+    display = ""
+    for field, wire, val in pb_fields(chat):
+        if wire != 2:
+            continue
+        if field == 2:  # ChatRecord.user
+            user = val
+        elif field == 3:  # ChatRecord.assistant
+            assistant = val
+        elif field == 4:  # ChatRecord.tool
+            tool = val
+        elif field == 6:  # ChatRecord.display
+            display = _text(val)
+
+    if user is not None:
+        content = ""
+        parts = []
+        for field, wire, val in pb_fields(user):
+            if wire != 2:
+                continue
+            if field == 1:  # UserMessage.content
+                content = _text(val)
+            elif field == 4:  # UserMessage.parts
+                for pfield, pwire, pval in pb_fields(val):
+                    if pwire == 2 and pfield in (1, 2):
+                        piece = _text(pval)
+                        if piece:
+                            parts.append(piece)
+        text = content or "\n".join(parts) or display
+        if text:
+            return {"kind": "user", "text": text}
+        return None
+
+    if assistant is not None:
+        content = ""
+        tool_calls = []
+        for field, wire, val in pb_fields(assistant):
+            if wire != 2:
+                continue
+            if field == 1:  # AssistantMessage.content
+                content = _text(val)
+            elif field == 2:  # AssistantMessage.tool_calls
+                call_id = name = arguments = ""
+                for cfield, cwire, cval in pb_fields(val):
+                    if cwire != 2:
+                        continue
+                    if cfield == 1:  # ToolCall.id
+                        call_id = _text(cval)
+                    elif cfield == 3:  # ToolCall.function
+                        for ffield, fwire, fval in pb_fields(cval):
+                            if fwire != 2:
+                                continue
+                            if ffield == 1:  # FunctionCall.name
+                                name = _text(fval)
+                            elif ffield == 2:  # FunctionCall.arguments
+                                arguments = _text(fval)
+                if name or arguments:
+                    tool_calls.append({"id": call_id, "name": name, "arguments": arguments})
+        if content or tool_calls:
+            return {"kind": "assistant", "text": content, "tool_calls": tool_calls}
+        return None
+
+    if tool is not None:
+        call_id = content = name = ""
+        for field, wire, val in pb_fields(tool):
+            if wire != 2:
+                continue
+            if field == 1:  # ToolMessage.tool_call_id
+                call_id = _text(val)
+            elif field == 2:  # ToolMessage.content
+                content = _text(val)
+            elif field == 3:  # ToolMessage.name
+                name = _text(val)
+        if content:
+            return {"kind": "tool", "call_id": call_id, "name": name, "content": content}
+        return None
+
+    return None
+
+
+def connect_ro():
+    path = db_path()
+    if not os.path.isfile(path):
+        return None
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+
+
+def cmd_resolve(cwd, sid=None):
+    conn = connect_ro()
+    if conn is None:
+        return 1
+    try:
+        if sid:
+            row = conn.execute(
+                "SELECT id, workspace, title, COALESCE(updated_at_seconds, created_at_seconds, 0)"
+                " FROM react_session WHERE id = ?",
+                (sid,),
+            ).fetchone()
+            guessed = False
+        else:
+            norm = os.path.realpath(cwd)
+            row = conn.execute(
+                "SELECT id, workspace, title, COALESCE(updated_at_seconds, created_at_seconds, 0)"
+                " FROM react_session"
+                " WHERE title != '' AND (workspace = ? OR workspace = ?)"
+                " ORDER BY COALESCE(updated_at_seconds, created_at_seconds, 0) DESC,"
+                "          COALESCE(updated_at_nanos, created_at_nanos, 0) DESC, id DESC"
+                " LIMIT 1",
+                (cwd, norm),
+            ).fetchone()
+            guessed = True
+    finally:
+        conn.close()
+    if not row:
+        return 1
+    print(json.dumps({
+        "id": row[0],
+        "cwd": row[1] or "",
+        "title": " ".join((row[2] or "").split()),
+        "updated_at": int(row[3] or 0),
+        "guessed": guessed,
+    }, ensure_ascii=False))
+    return 0
+
+
+def cmd_sig(sid):
+    conn = connect_ro()
+    if conn is None:
+        return 0
+    try:
+        # Empty sessions have only the initial context_window entry (count <= 1).
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM react_entry WHERE session_id = ?",
+            (sid,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row and row[0] > 1:
+        print(f"{sid}:{row[0]}:{row[1]}")
+    return 0
+
+
+def cmd_dump(sid, compact_windows=1):
+    conn = connect_ro()
+    if conn is None:
+        return 1
+    try:
+        wanted = max(0, int(compact_windows)) + 1
+        windows = [
+            r[0]
+            for r in conn.execute(
+                "SELECT sequence FROM react_entry"
+                " WHERE session_id = ? AND system_prompt_hash IS NOT NULL"
+                " ORDER BY sequence DESC LIMIT ?",
+                (sid, wanted),
+            ).fetchall()
+        ]
+        min_seq = min(windows) if len(windows) >= wanted else 0
+        for (blob,) in conn.execute(
+            "SELECT payload FROM react_entry WHERE session_id = ? AND sequence >= ? ORDER BY sequence ASC",
+            (sid, min_seq),
+        ):
+            try:
+                entry = decode_entry(blob)
+            except ValueError:
+                continue
+            if entry is not None:
+                print(json.dumps(entry, ensure_ascii=False))
+    finally:
+        conn.close()
+    return 0
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "resolve":
+        return cmd_resolve(argv[1], argv[2] if len(argv) >= 3 else None)
+    if len(argv) == 2 and argv[0] == "sig":
+        return cmd_sig(argv[1])
+    if len(argv) >= 2 and argv[0] == "dump":
+        return cmd_dump(argv[1], int(argv[2]) if len(argv) >= 3 else 1)
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except sqlite3.Error as e:
+        print(f"mirror-transcript: {e}", file=sys.stderr)
+        sys.exit(1)

@@ -144,20 +144,21 @@ local transcript = M
 local formats = {
   claude = require("util.agent_transcript.claude"),
   codex = require("util.agent_transcript.codex"),
+  mirror = require("util.agent_transcript.mirror"),
 }
 
 -- A named Sidekick tool identifies itself directly. For the generic zsh tool,
--- inspect the pane's process tree so Claude and Codex still share this viewer.
+-- inspect the pane's process tree so all supported agents share this viewer.
 local function process_agent(terminal)
   local name = terminal and terminal.tool and terminal.tool.name
-  if name == "claude" or name == "codex" then return name end
+  if formats[name] then return name end
   local pane = terminal and terminal.parent and terminal.parent.tmux_pid
   if not pane then return "claude" end
   local procs = require("sidekick.cli.procs").new()
   local tools = require("sidekick.config").tools()
   local found
   procs:walk(pane, function(proc)
-    for _, agent in ipairs({ "claude", "codex" }) do
+    for _, agent in ipairs({ "claude", "codex", "mirror" }) do
       if tools[agent] and tools[agent]:is_proc(proc) then
         found = agent
         return true
@@ -165,6 +166,14 @@ local function process_agent(terminal)
     end
   end)
   return found or "claude"
+end
+
+local function target_sig(agent, target)
+  local format = formats[agent]
+  if format and format.sig then return format.sig(target) end
+  local stat = target and uv.fs_stat(target)
+  if not stat or stat.size == 0 then return nil end
+  return transcript.file_sig(target)
 end
 
 function M.resolve(terminal, cwd, name)
@@ -267,7 +276,7 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
         vim.log.levels.WARN)
     end
     if not path then return nil end
-    local sig = transcript.file_sig(path)
+    local sig = target_sig(agent, path)
     local lines, blks = formats[agent].render(path, transcript, compact_windows)
     if not lines or #lines == 0 then return nil end
     local buf = vim.api.nvim_create_buf(true, true)
@@ -326,23 +335,21 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
     return buf, by_line, sig
   end
 
-  -- Bail on a missing or zero-byte transcript with a cheap stat, before asking
-  -- where to show it. The picker then comes ahead of the (possibly slow)
-  -- parse, so it appears immediately.
-  local path = resolve_path()
-  local stat = path and uv.fs_stat(path)
-  if not stat or stat.size == 0 then
+  -- Bail on a missing or empty transcript before asking where to show it. The
+  -- picker then comes ahead of the (possibly slow) parse, so it appears immediately.
+  local path, _, resolved_agent = resolve_path()
+  local sig = target_sig(resolved_agent, path)
+  if not sig then
     vim.notify("Transcript is empty", vim.log.levels.INFO)
     return
   end
   local target = win_picker.pick()
   if not target then return end
 
-  -- Reuse the cached buffer when the transcript file is unchanged; otherwise
+  -- Reuse the cached buffer when the transcript is unchanged; otherwise
   -- rebuild from fresh content. The cache entry also persists cache.cursor
   -- across close/reopen.
   cache = transcripts[terminal.id]
-  local sig = transcript.file_sig(path)
   local fresh = cache and cache.buf and vim.api.nvim_buf_is_valid(cache.buf)
       and sig and cache.sig == sig and cache.compact_windows == compact_windows
   if not fresh then

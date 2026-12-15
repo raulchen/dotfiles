@@ -6,6 +6,48 @@ local M = {}
 
 local uv = vim.uv or vim.loop
 
+local function inflight_path(path)
+  local id = type(path) == "string"
+      and path:match("([0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+)%.jsonl$")
+  if not id then return nil end
+  local uid = uv.getuid and uv.getuid() or nil
+  if not uid then return nil end
+  local tmp = vim.env.TMPDIR or "/tmp"
+  return ("%s/codex-inflight-%d/%s.json"):format(tmp:gsub("/+$", ""), uid, id)
+end
+
+-- Return (stat, text) for a live streaming turn written by
+-- libexec/agents/codex-live-stream, ignoring stale files whose worker exited.
+local function read_inflight(path)
+  local file = inflight_path(path)
+  local stat = file and uv.fs_stat(file)
+  if not stat or stat.size == 0 then return nil end
+  local fd = uv.fs_open(file, "r", 438)
+  if not fd then return nil end
+  local raw = uv.fs_read(fd, stat.size, 0)
+  uv.fs_close(fd)
+  local ok, data = pcall(vim.json.decode, raw or "")
+  if not ok or type(data) ~= "table" or type(data.pid) ~= "number"
+      or type(data.text) ~= "string" or data.text == "" then
+    return nil
+  end
+  local alive = uv.kill(data.pid, 0)
+  if alive == nil then return nil end
+  return stat, data.text
+end
+
+function M.sig(path)
+  local stat = path and uv.fs_stat(path)
+  local base = (stat and stat.size > 0) and ("%s:%d:%d:%d"):format(
+    path, stat.size, stat.mtime.sec, stat.mtime.nsec
+  ) or nil
+  local istat = read_inflight(path)
+  if istat then
+    return ("%s:live:%d:%d:%d"):format(base or path, istat.size, istat.mtime.sec, istat.mtime.nsec)
+  end
+  return base
+end
+
 local function first_line(fd, transcript)
   local parts, offset = {}, 0
   while offset < 4 * 1024 * 1024 do
@@ -214,6 +256,14 @@ function M.render(path, transcript, compact_windows)
         end
       end
     end
+  end
+  local _, live_text = read_inflight(path)
+  if live_text then
+    local lines = {}
+    push(lines, live_text)
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "_(streaming…)_"
+    transcript.append_turn(out, blocks, "assistant", lines, nil, true)
   end
   return out, blocks
 end

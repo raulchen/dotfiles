@@ -1,0 +1,206 @@
+#!/usr/bin/env node
+// Mirror a running Codex turn's streaming assistant text to /tmp for the
+// Neovim transcript viewer (nvim/lua/util/agent_transcript/codex.lua).
+//
+// Usage:
+//   codex-live-stream --watch    Hook entrypoint (UserPromptSubmit): reads hook
+//                                JSON on stdin, spawns a detached worker, exits.
+//   codex-live-stream --worker <thread_id>
+//                                Attaches to the local Codex daemon via
+//                                thread/resume (omitHistory: true) and writes
+//                                throttled deltas until turn/completed.
+"use strict";
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const { connect } = require("./codex-rpc.cjs");
+
+const FLUSH_MS = 200;
+const MAX_LIFETIME_MS = 60 * 60 * 1000;
+
+function inflightDir() {
+  return path.join(os.tmpdir(), `codex-inflight-${process.getuid()}`);
+}
+
+function inflightPath(threadId) {
+  return path.join(inflightDir(), `${threadId}.json`);
+}
+
+function lockPath(threadId) {
+  return path.join(inflightDir(), `${threadId}.lock`);
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === "EPERM";
+  }
+}
+
+function ensureDir() {
+  const dir = inflightDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(dir, 0o700); } catch {}
+  return dir;
+}
+
+function removeFile(file) {
+  try { fs.unlinkSync(file); } catch {}
+}
+
+function writeAtomic(file, payload) {
+  const dir = ensureDir();
+  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${Date.now()}`);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch {
+    removeFile(tmp);
+  }
+}
+
+function acquireLock(threadId) {
+  ensureDir();
+  const file = lockPath(threadId);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.writeFileSync(file, String(process.pid), { flag: "wx", mode: 0o600 });
+      return true;
+    } catch (err) {
+      if (err.code !== "EEXIST") return false;
+      let existing = 0;
+      try { existing = parseInt(fs.readFileSync(file, "utf8").trim(), 10); } catch {}
+      if (pidAlive(existing)) return false;
+      removeFile(file);
+    }
+  }
+  return false;
+}
+
+async function runWatch() {
+  let raw = "";
+  for await (const chunk of process.stdin) raw += chunk;
+  let hook;
+  try { hook = JSON.parse(raw); } catch { return; }
+  const threadId = hook?.session_id;
+  if (typeof threadId !== "string" || !/^[A-Za-z0-9_-]+$/.test(threadId)) return;
+  // Subagent threads inherit the main thread id in $CODEX_THREAD_ID.
+  if (process.env.CODEX_THREAD_ID && process.env.CODEX_THREAD_ID !== threadId) return;
+
+  const child = spawn(process.execPath, [__filename, "--worker", threadId], {
+    detached: true,
+    stdio: "ignore",
+  });
+  await new Promise((resolve) => {
+    child.once("spawn", resolve);
+    child.once("error", resolve);
+  });
+  child.unref();
+}
+
+async function runWorker(threadId) {
+  if (!/^[A-Za-z0-9_-]+$/.test(threadId)) return;
+  if (!acquireLock(threadId)) return;
+
+  const outFile = inflightPath(threadId);
+  const lkFile = lockPath(threadId);
+  const items = new Map(); // itemId -> accumulated text
+  let flushTimer = null;
+  let lastFlush = 0;
+  let rpc = null;
+  let doneResolve;
+  const done = new Promise((r) => { doneResolve = r; });
+
+  function currentText() {
+    const parts = [];
+    for (const text of items.values()) {
+      if (text) parts.push(text);
+    }
+    return parts.join("\n\n");
+  }
+
+  function flushNow() {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    lastFlush = Date.now();
+    const text = currentText();
+    if (!text) removeFile(outFile);
+    else writeAtomic(outFile, { pid: process.pid, text });
+  }
+
+  function scheduleFlush() {
+    const elapsed = Date.now() - lastFlush;
+    if (elapsed >= FLUSH_MS) {
+      flushNow();
+      return;
+    }
+    if (!flushTimer) {
+      flushTimer = setTimeout(flushNow, FLUSH_MS - elapsed);
+    }
+  }
+
+  function onNotification(msg) {
+    const params = msg.params || {};
+    if (params.threadId !== threadId) return;
+    if (msg.method === "item/agentMessage/delta") {
+      const id = params.itemId || "_";
+      const delta = typeof params.delta === "string" ? params.delta : "";
+      if (!delta) return;
+      items.set(id, (items.get(id) || "") + delta);
+      scheduleFlush();
+    } else if (msg.method === "item/completed") {
+      const id = params.item?.id || params.itemId;
+      if (id && items.delete(id)) flushNow();
+    } else if (msg.method === "turn/completed") {
+      items.clear();
+      removeFile(outFile);
+      doneResolve();
+    }
+  }
+
+  const cleanup = () => {
+    if (flushTimer) clearTimeout(flushTimer);
+    removeFile(outFile);
+    removeFile(lkFile);
+  };
+  process.once("SIGINT", () => { cleanup(); process.exit(0); });
+  process.once("SIGTERM", () => { cleanup(); process.exit(0); });
+
+  const lifetime = setTimeout(() => doneResolve(), MAX_LIFETIME_MS);
+  try {
+    rpc = await connect("dotfiles_live_stream", 3000, onNotification);
+    await rpc.call("thread/resume", { threadId, omitHistory: true });
+    // If the turn already finished before we attached, exit immediately.
+    const turns = await rpc.call("thread/turns/list", {
+      threadId, sortDirection: "desc", limit: 1, itemsView: "notLoaded",
+    });
+    const latest = turns?.data?.[0];
+    if (latest && latest.status && latest.status !== "inProgress") {
+      doneResolve();
+    }
+    await done;
+    await rpc.call("thread/unsubscribe", { threadId }).catch(() => {});
+  } catch {
+    // Daemon unavailable or thread closed: exit silently.
+  } finally {
+    clearTimeout(lifetime);
+    rpc?.close();
+    cleanup();
+  }
+}
+
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  if (args[0] === "--watch") {
+    runWatch().catch(() => {});
+  } else if (args[0] === "--worker" && args[1]) {
+    runWorker(args[1]).catch(() => {});
+  }
+}

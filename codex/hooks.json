@@ -13,6 +13,11 @@
             "type": "command",
             "command": "~/dotfiles/libexec/agents/codex-retitle --watch",
             "timeout": 3
+          },
+          {
+            "type": "command",
+            "command": "~/dotfiles/libexec/agents/codex-live-stream --watch",
+            "timeout": 1
           }
         ]
       }

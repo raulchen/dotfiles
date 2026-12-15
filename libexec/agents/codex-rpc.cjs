@@ -3,7 +3,7 @@
 const net = require("node:net");
 const { execFileSync } = require("node:child_process");
 
-async function connect(clientName = "dotfiles", timeout = 5000) {
+async function connect(clientName = "dotfiles", timeout = 5000, onNotification = null) {
   const daemon = JSON.parse(execFileSync("codex", ["app-server", "daemon", "version"], {
     encoding: "utf8", timeout, stdio: ["ignore", "pipe", "ignore"],
   }));
@@ -88,6 +88,12 @@ async function connect(clientName = "dotfiles", timeout = 5000) {
       try { message = JSON.parse(event.data); } catch {
         fail(new Error("Invalid JSON from Codex daemon"));
         close();
+        return;
+      }
+      if (message.id === undefined) {
+        if (message.method && onNotification) {
+          try { onNotification(message); } catch {}
+        }
         return;
       }
       const entry = pending.get(message.id);

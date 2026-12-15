@@ -287,9 +287,9 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
     -- document on first parse (~20ms/1000 lines, range hints don't help) — a
     -- one-time open-time hit. Collapsing tool bodies out of the buffer keeps
     -- this line count small, so markdown (treesitter + render-markdown) stays
-    -- affordable; past 5000 lines fall back to `bigfile` (plain vim syntax, no
-    -- treesitter) so opening a huge dump stays snappy.
-    local big = #lines > 5000
+    -- affordable; past 20000 lines (~200ms parse) fall back to `bigfile` (plain
+    -- vim syntax, no treesitter) so opening a huge dump stays snappy.
+    local big = #lines > 20000
     vim.bo[buf].filetype = big and "bigfile" or "markdown"
     local tool = terminal.tool and terminal.tool.name or "sidekick"
     local name = ("Transcript: %s"):format(tool)

@@ -102,9 +102,15 @@ local sidekick = {
           select = { "<c-]><c-s>", "select", mode = "nt", desc = "select or start a session" },
           transcript = {
             "<c-]><c-h>",
+            function() transcript.open({ float = true }) end,
+            mode = "nt",
+            desc = "open agent transcript in float",
+          },
+          transcript_pick = {
+            "<c-]>h",
             function() transcript.open() end,
             mode = "nt",
-            desc = "open agent transcript snapshot",
+            desc = "open agent transcript (pick window)",
           },
           cycle_layout = { "<c-]><c-v>", cycle_layout, mode = "nt", desc = "cycle layout: bottom/right/float" },
           hide_ctrl_q = false, -- Disable hiding the terminal with Ctrl-Q in normal mode.

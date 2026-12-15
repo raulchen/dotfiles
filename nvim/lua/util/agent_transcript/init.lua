@@ -257,7 +257,7 @@ local function choose_candidate(terminal, term_cwd, agent, done)
   end)
 end
 
-local function open_terminal(terminal, term_cwd, agent, compact_windows, selected_path)
+local function open_terminal(terminal, term_cwd, agent, compact_windows, selected_path, use_float)
   local function resolve_path()
     if selected_path then return selected_path, false, agent end
     return M.resolve(terminal, term_cwd, agent)
@@ -343,7 +343,7 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
     vim.notify("Transcript is empty", vim.log.levels.INFO)
     return
   end
-  local target = win_picker.pick()
+  local target = use_float and { float = true } or win_picker.pick()
   if not target then return end
 
   -- Reuse the cached buffer when the transcript is unchanged; otherwise
@@ -479,8 +479,34 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
     })
   end
 
+  local function close_float(w)
+    w = w or vim.api.nvim_get_current_win()
+    if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_config(w).relative ~= "" then
+      vim.api.nvim_win_close(w, true)
+      if terminal and terminal:is_open() and terminal:win_valid() then
+        vim.api.nvim_set_current_win(terminal.win)
+        vim.schedule(vim.cmd.startinsert)
+      end
+    end
+  end
+
+  local function send_selection()
+    local w = vim.api.nvim_get_current_win()
+    local mode = vim.fn.mode()
+    local lines = vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos("."), { type = mode })
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
+    local msg = table.concat(lines, "\n")
+    if msg == "" then return end
+    close_float(w)
+    if terminal and terminal.is_running and terminal:is_running() then
+      terminal:send(msg .. "\n")
+    else
+      require("sidekick.cli").send({ msg = msg })
+    end
+  end
+
   local refresh
-  local function bind_keys(buf)
+  local function bind_keys(buf, w)
     vim.keymap.set("n", "r", refresh, { buffer = buf, desc = "Refresh transcript" })
     vim.keymap.set("n", "m", select_message, { buffer = buf, desc = "Search messages" })
     -- Peek the block under the cursor in a float, loaded on demand.
@@ -491,6 +517,16 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
       { buffer = buf, desc = "Next turn" })
     vim.keymap.set("n", "[[", function() vim.fn.search([[\v^(You|Agent)$]], "bW") end,
       { buffer = buf, desc = "Prev turn" })
+    vim.keymap.set("x", "<leader>av", send_selection,
+      { buffer = buf, desc = "Send visual selection" })
+    local is_float = w and vim.api.nvim_win_is_valid(w)
+        and vim.api.nvim_win_get_config(w).relative ~= ""
+    if is_float then
+      vim.keymap.set("n", "q", function() close_float() end,
+        { buffer = buf, desc = "Close transcript float" })
+    else
+      pcall(vim.keymap.del, "n", "q", { buffer = buf })
+    end
   end
 
   refresh = function()
@@ -506,7 +542,7 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
     cache.buf, cache.blocks, cache.sig = rb, rblocks, rsig
     vim.api.nvim_win_set_buf(w, rb)
     pcall(vim.api.nvim_buf_delete, prev, { force = true })
-    bind_keys(rb)
+    bind_keys(rb, w)
     local new_total = vim.api.nvim_buf_line_count(rb)
     local h = vim.api.nvim_win_get_height(w)
     if at_bottom then
@@ -531,16 +567,24 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
     end
   end
 
-  bind_keys(cache.buf)
+  bind_keys(cache.buf, win)
 
   vim.cmd.stopinsert()
 end
 
 -- Open the focused sidekick terminal's agent transcript in a read-only markdown
--- buffer, shown wherever the window picker is pointed. `compact_windows` is the
--- number of completed windows to retain before the current one (default one).
--- Closing the buffer is the window's business, not ours.
-function M.open(compact_windows)
+-- buffer. Accepts either a `compact_windows` integer or `{ compact_windows?:
+-- number, float?: boolean }` (when `float` is true, opens directly in a float
+-- without showing the window picker).
+function M.open(opts)
+  local compact_windows, use_float
+  if type(opts) == "table" then
+    compact_windows = opts.compact_windows
+    use_float = opts.float == true
+  else
+    compact_windows = opts
+    use_float = false
+  end
   compact_windows = compact_windows == nil and 1 or compact_windows
   if type(compact_windows) ~= "number" or compact_windows < 0
       or compact_windows ~= math.floor(compact_windows) then
@@ -558,9 +602,9 @@ function M.open(compact_windows)
 
   choose_candidate(terminal, term_cwd, agent, function(candidate, fallback)
     if candidate then
-      open_terminal(terminal, term_cwd, agent, compact_windows, candidate.path)
+      open_terminal(terminal, term_cwd, agent, compact_windows, candidate.path, use_float)
     elseif fallback then
-      open_terminal(terminal, term_cwd, agent, compact_windows)
+      open_terminal(terminal, term_cwd, agent, compact_windows, nil, use_float)
     end
   end)
 end

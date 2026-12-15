@@ -497,6 +497,9 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
     -- Wherever the transcript is now, which need not be the window it opened in.
     local w = vim.fn.bufwinid(cache.buf)
     if w == -1 then return end
+    local old_total = vim.api.nvim_buf_line_count(cache.buf)
+    local view = vim.api.nvim_win_call(w, vim.fn.winsaveview)
+    local at_bottom = view.lnum >= math.max(1, old_total - 1)
     local rb, rblocks, rsig = build_buf()
     if not rb then return end
     local prev = cache.buf
@@ -504,7 +507,28 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
     vim.api.nvim_win_set_buf(w, rb)
     pcall(vim.api.nvim_buf_delete, prev, { force = true })
     bind_keys(rb)
-    place_cursor(w)
+    local new_total = vim.api.nvim_buf_line_count(rb)
+    local h = vim.api.nvim_win_get_height(w)
+    if at_bottom then
+      cache.cursor = { new_total, 0 }
+      vim.api.nvim_win_call(w, function()
+        pcall(vim.fn.winrestview, {
+          topline = math.max(1, new_total - h + 1),
+          lnum = new_total,
+          col = 0,
+        })
+      end)
+    else
+      local lnum = math.min(view.lnum, new_total)
+      cache.cursor = { lnum, view.col }
+      vim.api.nvim_win_call(w, function()
+        pcall(vim.fn.winrestview, {
+          topline = math.min(view.topline, new_total),
+          lnum = lnum,
+          col = view.col,
+        })
+      end)
+    end
   end
 
   bind_keys(cache.buf)

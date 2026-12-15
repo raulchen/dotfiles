@@ -3,6 +3,7 @@
 local prompt_patterns = {
   claude = [[^❯ ]],
   codex = [[^› ]],
+  mirror = [[^› ]],
   agy = [[^\(> \|>$\)]],
 }
 local default_prompt_pattern = [[^\(❯ \|› \)]]
@@ -143,6 +144,11 @@ local sidekick = {
         },
         claude = {
           cmd = { "claude", "--allow-dangerously-skip-permissions" },
+        },
+        mirror = {
+          cmd = { "mirror" },
+          is_proc = "\\<mirror\\.cli\\.main\\>",
+          continue = { "--continue" },
         },
       },
     },

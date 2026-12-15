@@ -51,7 +51,11 @@ STATE_DIR = os.path.join(
     os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "workspace-snapshot"
 )
 SHELLS = {"zsh", "bash", "sh", "fish"}
-RESUME = {"claude": lambda sid: ["claude", "--resume", sid], "codex": lambda sid: ["codex", "resume", sid]}
+RESUME = {
+    "claude": lambda sid: ["claude", "--resume", sid],
+    "codex": lambda sid: ["codex", "resume", sid],
+    "mirror": lambda sid: ["mirror", "--conversation-id", sid],
+}
 SEP = "\x1f"  # Window and session names may hold tabs.
 PANE_FIELDS = (
     "pane_id", "pane_pid", "pane_index", "pane_active", "pane_current_path", "window_index", "window_active",

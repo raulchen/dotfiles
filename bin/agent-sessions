@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Switch between recent coding-agent sessions with fzf, or list them.
 
-Supported agents: Claude Code and Codex. Each has an adapter class (Agent)
+Supported agents: Claude Code, Codex and Mirror. Each has an adapter class (Agent)
 registered in AGENTS, which lists its sessions, previews one, gives its resume
 command, and finds its running processes. The rest is agent-independent.
 
@@ -103,6 +103,44 @@ def boot_time():
             if line.startswith("btime "):
                 return int(line.split()[1])
     return 0
+
+
+def _pb_varint(data, i):
+    result = shift = 0
+    while i < len(data):
+        b = data[i]
+        i += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, i
+        shift += 7
+    raise ValueError("truncated protobuf varint")
+
+
+def pb_fields(data):
+    """Yield (field_number, wire_type, value) from a protobuf wire message."""
+    i, n = 0, len(data)
+    while i < n:
+        tag, i = _pb_varint(data, i)
+        field, wire = tag >> 3, tag & 7
+        if wire == 0:
+            val, i = _pb_varint(data, i)
+        elif wire == 1:
+            if i + 8 > n:
+                raise ValueError("truncated protobuf fixed64")
+            val, i = data[i : i + 8], i + 8
+        elif wire == 2:
+            length, i = _pb_varint(data, i)
+            if i + length > n:
+                raise ValueError("truncated protobuf bytes")
+            val, i = data[i : i + length], i + length
+        elif wire == 5:
+            if i + 4 > n:
+                raise ValueError("truncated protobuf fixed32")
+            val, i = data[i : i + 4], i + 4
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire}")
+        yield field, wire, val
 
 
 # Agent adapters. Running agents come from /proc (Linux only; elsewhere no
@@ -443,7 +481,169 @@ class Codex(Agent):
         return running
 
 
-AGENTS = {agent.name: agent for agent in (Claude(), Codex())}
+class Mirror(Agent):
+    """Mirror: react_session and react_entry (protobuf AgentMessage blobs) in
+    $MIRROR_STATE_DB (default ~/.mirror/state.db). Empty sessions without a
+    title are skipped when listing. Running agents come from interactive
+    `python -m mirror.cli.main` processes: the id the agent-status extension
+    recorded on its tmux pane, else --conversation-id in its command line."""
+
+    name, title, color = "mirror", "Mirror", "\033[35m"
+
+    @staticmethod
+    def db_path():
+        return os.environ.get("MIRROR_STATE_DB") or os.path.expanduser("~/.mirror/state.db")
+
+    @staticmethod
+    def _decode_chat(blob):
+        """Return ('user'|'assistant', text) for a chat AgentMessage blob, or (None, '')."""
+        chat = None
+        for field, wire, val in pb_fields(blob):
+            if field == 4 and wire == 2:  # AgentMessage.chat
+                chat = val
+                break
+        if chat is None:
+            return None, ""
+        user = assistant = display = None
+        for field, wire, val in pb_fields(chat):
+            if wire != 2:
+                continue
+            if field == 2:  # ChatRecord.user
+                user = val
+            elif field == 3:  # ChatRecord.assistant
+                assistant = val
+            elif field == 6:  # ChatRecord.display
+                display = val.decode("utf-8", errors="replace").strip()
+        if user is not None:
+            content = ""
+            parts = []
+            for field, wire, val in pb_fields(user):
+                if wire != 2:
+                    continue
+                if field == 1:  # UserMessage.content
+                    content = val.decode("utf-8", errors="replace").strip()
+                elif field == 4:  # UserMessage.parts
+                    for pfield, pwire, pval in pb_fields(val):
+                        if pwire == 2 and pfield in (1, 2):
+                            text = pval.decode("utf-8", errors="replace").strip()
+                            if text:
+                                parts.append(text)
+            text = content or "\n".join(parts) or (display or "")
+            return "user", text
+        if assistant is not None:
+            content = ""
+            for field, wire, val in pb_fields(assistant):
+                if field == 1 and wire == 2:  # AssistantMessage.content
+                    content = val.decode("utf-8", errors="replace").strip()
+            return "assistant", content
+        return None, ""
+
+    def sessions(self, limit, cwd_filter, sid=None):
+        db = self.db_path()
+        if not os.path.isfile(db):
+            return []
+        query = """
+            SELECT id, workspace, title, COALESCE(updated_at_seconds, created_at_seconds, 0)
+            FROM react_session
+            WHERE (title != '' OR ? IS NOT NULL)
+              AND (? IS NULL OR workspace = ?)
+              AND (? IS NULL OR id = ?)
+            ORDER BY COALESCE(updated_at_seconds, created_at_seconds, 0) DESC,
+                     COALESCE(updated_at_nanos, created_at_nanos, 0) DESC,
+                     id DESC
+            LIMIT ?
+        """
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+            rows = conn.execute(query, (sid, cwd_filter, cwd_filter, sid, sid, limit)).fetchall()
+            conn.close()
+        except sqlite3.Error as e:
+            print(f"agent-sessions: can't read Mirror sessions: {e}", file=sys.stderr)
+            return []
+        return [
+            Session(self.name, row_id, cwd or "", one_line(title), float(updated), db)
+            for row_id, cwd, title, updated in rows
+        ]
+
+    def session(self, sid):
+        found = self.sessions(1, None, sid)
+        return found[0] if found else None
+
+    def preview(self, sid, path):
+        db = path or self.db_path()
+        started, turns = None, []
+        if not os.path.isfile(db):
+            return "", started, turns
+        try:
+            with sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2) as conn:
+                row = conn.execute(
+                    "SELECT created_at_seconds FROM react_session WHERE id = ?", (sid,)
+                ).fetchone()
+                if row and row[0]:
+                    started = float(row[0])
+                # Scan newest entries first until PREVIEW_TURNS user prompts are seen.
+                # Keep the last non-empty assistant reply after each prompt.
+                reply = ""
+                for (blob,) in conn.execute(
+                    "SELECT payload FROM react_entry WHERE session_id = ? ORDER BY sequence DESC",
+                    (sid,),
+                ):
+                    try:
+                        role, text = self._decode_chat(blob)
+                    except ValueError:
+                        continue
+                    if not text:
+                        continue
+                    if role == "assistant" and not reply:
+                        reply = text
+                    elif role == "user":
+                        turns.append([text, reply])
+                        reply = ""
+                        if len(turns) >= PREVIEW_TURNS:
+                            break
+                turns.reverse()
+        except (sqlite3.Error, TypeError, ValueError):
+            pass
+        return "", started, turns
+
+    def resume_command(self, sid):
+        return ["mirror", "--conversation-id", sid]
+
+    @staticmethod
+    def _cli_conversation_id(args):
+        for i, arg in enumerate(args):
+            if arg == "--conversation-id" and i + 1 < len(args):
+                return args[i + 1]
+            if arg.startswith("--conversation-id="):
+                return arg.split("=", 1)[1]
+        return None
+
+    def running(self):
+        running = {}
+        if not os.path.isdir("/proc"):
+            return running
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            args = proc_read(entry, "cmdline")
+            if not args:
+                continue
+            try:
+                m_idx = args.index("-m")
+            except ValueError:
+                continue
+            if m_idx + 1 >= len(args) or args[m_idx + 1] != "mirror.cli.main":
+                continue
+            stat = proc_stat(entry)
+            if not stat or stat[4] == "0":
+                continue
+            sid = recorded_session(entry, self.name) or self._cli_conversation_id(args)
+            if sid:
+                running[sid] = int(entry)
+        return running
+
+
+AGENTS = {agent.name: agent for agent in (Claude(), Codex(), Mirror())}
 
 
 def running_agents():

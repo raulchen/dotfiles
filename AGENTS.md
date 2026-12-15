@@ -21,6 +21,7 @@ This dotfiles repository contains configuration files for various development to
 - **`yazi/`** - Yazi terminal file manager configuration
 - **`claude/`** - Claude Code settings and keybindings
 - **`codex/`** - Codex configuration and hooks
+- **`mirror/`** - Mirror keybindings and extensions
 - **`bin/`** - Human-facing commands and utility scripts; added to `PATH`
 - **`libexec/`** - Internal executables invoked by configurations and other scripts; not intended for direct use
   - `agents/` - Coding-agent integration: status hooks, tmux indicators, retitling, status line

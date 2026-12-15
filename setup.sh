@@ -85,6 +85,15 @@ done
 sudo mkdir -p /etc/codex
 link_file "$base_dir/codex/config.toml" /etc/codex/config.toml true
 
+mkdir -p ~/.mirror/extensions
+for f in "$base_dir"/mirror/*; do
+    [[ $(basename "$f") == extensions ]] && continue
+    link_file "$f" ~/.mirror/"$(basename "$f")"
+done
+for ext in "$base_dir"/mirror/extensions/*; do
+    link_file "$ext" ~/.mirror/extensions/"$(basename "$ext")"
+done
+
 mkdir -p ~/.config
 xdg_configs=(nvim tmux git lsd wezterm ghostty yazi)
 for name in "${xdg_configs[@]}"; do

@@ -1,0 +1,24 @@
+[
+  {
+    "action": { "type": "OpenWorkspaces" },
+    "keys": [["c-x", "c-w"]]
+  },
+  {
+    "action": {
+      "type": "RoutedExtensionAction",
+      "extension_id": "core/editor",
+      "action": {
+        "type": "mirror.cli.extensions.editor.extension.OpenEditor"
+      }
+    },
+    "keys": [["c-x", "c-p"]]
+  },
+  {
+    "action": { "type": "OpenNewWorkspace" },
+    "keys": [["c-x", "c-n"]]
+  },
+  {
+    "action": { "type": "DetachRequested" },
+    "keys": [["c-x", "c-b"]]
+  }
+]

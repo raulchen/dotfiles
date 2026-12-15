@@ -47,10 +47,17 @@ def read_inflight(sid):
     except PermissionError:
         pass
     text = data.get("text") if isinstance(data.get("text"), str) else ""
+    reasoning = data.get("reasoning") if isinstance(data.get("reasoning"), str) else ""
     calls = data.get("tool_calls") if isinstance(data.get("tool_calls"), list) else []
-    if not text and not calls:
+    if not text and not reasoning and not calls:
         return None, None
-    return st, {"kind": "assistant", "text": text, "tool_calls": calls, "streaming": True}
+    return st, {
+        "kind": "assistant",
+        "text": text,
+        "reasoning": reasoning,
+        "tool_calls": calls,
+        "streaming": True,
+    }
 
 
 def _pb_varint(data, i):
@@ -175,7 +182,7 @@ def decode_entry(blob):
         return None
 
     if assistant is not None:
-        content = ""
+        content = reasoning = refusal = ""
         tool_calls = []
         for field, wire, val in pb_fields(assistant):
             if wire != 2:
@@ -199,8 +206,18 @@ def decode_entry(blob):
                                 arguments = _text(fval)
                 if name or arguments:
                     tool_calls.append({"id": call_id, "name": name, "arguments": arguments})
-        if content or tool_calls:
-            return {"kind": "assistant", "text": content, "tool_calls": tool_calls}
+            elif field == 3:  # AssistantMessage.reasoning_content
+                reasoning = _text(val)
+            elif field == 5:  # AssistantMessage.refusal
+                refusal = _text(val)
+        text = "\n\n".join(p.strip() for p in (content, refusal) if p.strip())
+        if text or reasoning.strip() or tool_calls:
+            return {
+                "kind": "assistant",
+                "text": text,
+                "reasoning": reasoning.strip(),
+                "tool_calls": tool_calls,
+            }
         return None
 
     if tool is not None:

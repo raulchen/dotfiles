@@ -139,6 +139,16 @@ function M.render(session_id, transcript, compact_windows)
           push(body, ev.text)
           transcript.append_turn(out, blocks, "user", body, nil, true)
         elseif ev.kind == "assistant" then
+          local reasoning = type(ev.reasoning) == "string" and vim.trim(ev.reasoning) or ""
+          if reasoning ~= "" then
+            if #out > 0 and out[#out] ~= "" then out[#out + 1] = "" end
+            local rlines = {}
+            push(rlines, reasoning)
+            for _, rl in ipairs(rlines) do
+              out[#out + 1] = rl == "" and ">" or ("> " .. rl)
+            end
+            out[#out + 1] = ""
+          end
           local body, body_blocks, has_text = {}, {}, false
           if type(ev.text) == "string" and ev.text ~= "" then
             has_text = true
@@ -163,9 +173,14 @@ function M.render(session_id, transcript, compact_windows)
             local lang, code = tool_render(name, input)
             body_blocks[#body_blocks + 1] = { #body, transcript.fenced(lang, code) }
           end
-          if ev.streaming and #body > 0 then
-            body[#body + 1] = ""
-            body[#body + 1] = "_(streaming…)_"
+          if ev.streaming then
+            if #body > 0 then
+              body[#body + 1] = ""
+              body[#body + 1] = "_(streaming…)_"
+            elseif reasoning ~= "" then
+              out[#out + 1] = "_(streaming…)_"
+              out[#out + 1] = ""
+            end
           end
           if #body > 0 then
             transcript.append_turn(out, blocks, "assistant", body, body_blocks, has_text)

@@ -40,9 +40,10 @@ def _inflight_path(session_id: str) -> pathlib.Path:
 def _write_inflight(
   session_id: str,
   text: str,
+  reasoning: str,
   tool_calls: list[dict[str, str]],
 ) -> None:
-  if not text and not tool_calls:
+  if not text and not reasoning and not tool_calls:
     _remove_inflight(session_id)
     return
   directory = _inflight_dir()
@@ -50,7 +51,12 @@ def _write_inflight(
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
     payload = json.dumps(
-      {'pid': os.getpid(), 'text': text, 'tool_calls': tool_calls},
+      {
+        'pid': os.getpid(),
+        'text': text,
+        'reasoning': reasoning,
+        'tool_calls': tool_calls,
+      },
       ensure_ascii=False,
     ).encode('utf-8')
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=f'.{session_id}.')
@@ -79,20 +85,22 @@ def _remove_inflight(session_id: str) -> None:
 @dataclasses.dataclass
 class _StreamBuffer:
   text_parts: list[str] = dataclasses.field(default_factory=list)
+  reasoning_parts: list[str] = dataclasses.field(default_factory=list)
   tool_names: dict[int, str] = dataclasses.field(default_factory=dict)
   tool_args: dict[int, list[str]] = dataclasses.field(default_factory=dict)
   last_flush: float = 0.0
   timer: asyncio.TimerHandle | None = None
 
-  def snapshot(self) -> tuple[str, list[dict[str, str]]]:
+  def snapshot(self) -> tuple[str, str, list[dict[str, str]]]:
     text = ''.join(self.text_parts)
+    reasoning = ''.join(self.reasoning_parts)
     calls: list[dict[str, str]] = []
     for idx in sorted(self.tool_names.keys() | self.tool_args.keys()):
       name = self.tool_names.get(idx, '')
       args = ''.join(self.tool_args.get(idx, ()))
       if name or args:
         calls.append({'id': '', 'name': name, 'arguments': args})
-    return text, calls
+    return text, reasoning, calls
 
 
 @dataclasses.dataclass(frozen=True)
@@ -144,6 +152,10 @@ class LiveTranscriptExtension(extension.Extension[None, _ClearSession, None]):
     if kind == 'stream_content' and delta.stream_content.content:
       buf = self._buffers.setdefault(sid, _StreamBuffer())
       buf.text_parts.append(delta.stream_content.content)
+      self._schedule_flush(sid, buf)
+    elif kind == 'stream_reasoning' and delta.stream_reasoning.reasoning:
+      buf = self._buffers.setdefault(sid, _StreamBuffer())
+      buf.reasoning_parts.append(delta.stream_reasoning.reasoning)
       self._schedule_flush(sid, buf)
     elif kind == 'stream_refusal' and delta.stream_refusal.refusal:
       buf = self._buffers.setdefault(sid, _StreamBuffer())
@@ -201,8 +213,8 @@ class LiveTranscriptExtension(extension.Extension[None, _ClearSession, None]):
       return
     buf.timer = None
     buf.last_flush = time.monotonic()
-    text, calls = buf.snapshot()
-    _write_inflight(sid, text, calls)
+    text, reasoning, calls = buf.snapshot()
+    _write_inflight(sid, text, reasoning, calls)
 
   def _clear(self, sid: str) -> None:
     buf = self._buffers.pop(sid, None)

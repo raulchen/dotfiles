@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Record a coding agent's state on its tmux pane, for the tmux indicators.
 #
-# Usage: ~/dotfiles/libexec/agents/agent-status <claude|codex> <state> [--json]
+# Usage: ~/dotfiles/libexec/agents/agent-status <claude|codex|mirror> <state> [--json]
 #   state: working, blocked, done, idle, or clear to forget the agent.
 #
-# Called from the agents' hooks (claude/settings.json, codex/hooks.json). They
+# Called from the agents' hooks (claude/settings.json, codex/hooks.json,
+# mirror/extensions/agent-status/extension.py). They
 # run inside the agent, so $TMUX_PANE is the agent's pane. Sets its pane
 # options @agent_state, @agent_id (the hook JSON's session_id) and @agent_kind,
 # or unsets them for clear, then runs tmux-agent-render (beside this script)
@@ -23,7 +24,7 @@ for arg; do
   [[ $arg == --json ]] && printf '{}\n'
 done
 
-[[ $kind == claude || $kind == codex ]] || exit 0
+[[ $kind == claude || $kind == codex || $kind == mirror ]] || exit 0
 case $state in
   working | blocked | done | idle | clear) ;;
   *) exit 0 ;;

@@ -20,5 +20,9 @@
   {
     "action": { "type": "DetachRequested" },
     "keys": [["c-x", "c-b"]]
+  },
+  {
+    "action": { "type": "RunFrontendCommand", "name": "ssh" },
+    "keys": [["c-x", "c-s"]]
   }
 ]

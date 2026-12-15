@@ -4,8 +4,8 @@ Integration of terminal coding agents with nvim, tmux and zsh.
 
 ## Features
 
-Claude Code and Codex support all the features below. agy runs in sidekick.nvim
-terminals only.
+Claude Code, Codex and Mirror support all the features below. agy runs in
+sidekick.nvim terminals only.
 
 - **Agent terminals in nvim** (sidekick.nvim): run agents in an nvim terminal
   that persists in tmux, send editor context to them, and switch between
@@ -27,7 +27,7 @@ give it the tmux indicators; the rest add features.
 
 | Extension point | Contract | Where |
 | --- | --- | --- |
-| Lifecycle hooks | Call `agent-status <kind> <state>` on lifecycle events, with the hook JSON (`session_id`) on stdin. | `claude/settings.json`, `codex/hooks.json` |
+| Lifecycle hooks | Call `agent-status <kind> <state>` on lifecycle events, with the hook JSON (`session_id`) on stdin. | `claude/settings.json`, `codex/hooks.json`, `mirror/extensions/agent-status/` |
 | State recorder | Stores the state on the agent's tmux pane and re-renders. | `libexec/agents/agent-status` |
 | tmux rendering | Agent-independent: reads pane states, keyed by pane. | `libexec/agents/tmux-agent-render` |
 | Session adapter | A class with `sessions`, `session`, `preview`, `resume_command` and `running`, registered in `AGENTS`. | `bin/agent-sessions` |

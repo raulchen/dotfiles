@@ -18,10 +18,39 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 
 
 def db_path():
     return os.environ.get("MIRROR_STATE_DB") or os.path.expanduser("~/.mirror/state.db")
+
+
+def read_inflight(sid):
+    """Return (stat, entry_dict) for an active in-flight stream written by
+    mirror/extensions/live-transcript, or (None, None) if absent or stale."""
+    path = os.path.join(tempfile.gettempdir(), f"mirror-inflight-{os.getuid()}", f"{sid}.json")
+    try:
+        st = os.stat(path)
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    pid = data.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return None, None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None, None
+    except PermissionError:
+        pass
+    text = data.get("text") if isinstance(data.get("text"), str) else ""
+    calls = data.get("tool_calls") if isinstance(data.get("tool_calls"), list) else []
+    if not text and not calls:
+        return None, None
+    return st, {"kind": "assistant", "text": text, "tool_calls": calls, "streaming": True}
 
 
 def _pb_varint(data, i):
@@ -249,8 +278,13 @@ def cmd_sig(sid):
         ).fetchone()
     finally:
         conn.close()
-    if row and row[0] > 1:
-        print(f"{sid}:{row[0]}:{row[1]}")
+    count, max_seq = (row[0], row[1]) if row else (0, 0)
+    inflight_stat, _ = read_inflight(sid)
+    if count > 1 or inflight_stat is not None:
+        if inflight_stat is not None:
+            print(f"{sid}:{count}:{max_seq}:{inflight_stat.st_mtime_ns}:{inflight_stat.st_size}")
+        else:
+            print(f"{sid}:{count}:{max_seq}")
     return 0
 
 
@@ -282,6 +316,9 @@ def cmd_dump(sid, compact_windows=1):
                 print(json.dumps(entry, ensure_ascii=False))
     finally:
         conn.close()
+    _, inflight = read_inflight(sid)
+    if inflight is not None:
+        print(json.dumps(inflight, ensure_ascii=False))
     return 0
 
 

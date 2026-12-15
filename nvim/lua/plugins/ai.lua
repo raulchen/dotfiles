@@ -149,6 +149,10 @@ local sidekick = {
           cmd = { "mirror" },
           is_proc = "\\<mirror\\.cli\\.main\\>",
           continue = { "--continue" },
+          -- Mirror runs in alternate-screen fullscreen, so tmux capture-pane
+          -- only holds the visible screen. Forward mouse wheel to Mirror and
+          -- use <c-]><c-h> for Vim-native transcript navigation.
+          native_scroll = true,
         },
       },
     },

@@ -163,6 +163,10 @@ function M.render(session_id, transcript, compact_windows)
             local lang, code = tool_render(name, input)
             body_blocks[#body_blocks + 1] = { #body, transcript.fenced(lang, code) }
           end
+          if ev.streaming and #body > 0 then
+            body[#body + 1] = ""
+            body[#body + 1] = "_(streaming…)_"
+          end
           if #body > 0 then
             transcript.append_turn(out, blocks, "assistant", body, body_blocks, has_text)
           end

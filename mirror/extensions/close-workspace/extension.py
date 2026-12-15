@@ -7,6 +7,8 @@ import dataclasses
 from collections.abc import Sequence
 from typing import override
 
+from prompt_toolkit import filters
+
 from mirror.cli import actions, effects, extension, keymap, state, workspaces
 
 
@@ -51,6 +53,8 @@ class CloseWorkspaceExtension(extension.Extension[None, CloseOrQuit, None]):
       return None, ()
     if global_state.session.read_only:
       return None, (effects.CloseInspection(),)
+    if filters.vi_navigation_mode():
+      return None, (effects.NavigateHistory(actions.NavigateHistory('page_down')),)
     return None, (self.effect(action.action),)
 
   @override

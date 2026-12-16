@@ -193,7 +193,7 @@ function M.render(session_id, transcript, compact_windows)
               blank = false,
             })
         elseif ev.kind == "task_result" and type(ev.content) == "string" and ev.content ~= "" then
-          local is_agent = ev.name == "subagent"
+          local is_agent = ev.name == "subagent" or ev.name == "spawn_agent"
           transcript.append_block(out, blocks,
             is_agent and "subagent response" or "result", ev.content, {
               preview = is_agent and nil or ev.content,

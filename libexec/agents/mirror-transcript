@@ -25,6 +25,18 @@ def db_path():
     return os.environ.get("MIRROR_STATE_DB") or os.path.expanduser("~/.mirror/state.db")
 
 
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def read_inflight(sid):
     """Return (stat, entry_dict) for an active in-flight stream written by
     mirror/extensions/live-transcript, or (None, None) if absent or stale."""
@@ -35,17 +47,8 @@ def read_inflight(sid):
             data = json.load(f)
     except (OSError, ValueError):
         return None, None
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or not _pid_alive(data.get("pid")):
         return None, None
-    pid = data.get("pid")
-    if not isinstance(pid, int) or pid <= 0:
-        return None, None
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return None, None
-    except PermissionError:
-        pass
     text = data.get("text") if isinstance(data.get("text"), str) else ""
     reasoning = data.get("reasoning") if isinstance(data.get("reasoning"), str) else ""
     calls = data.get("tool_calls") if isinstance(data.get("tool_calls"), list) else []
@@ -58,6 +61,60 @@ def read_inflight(sid):
         "tool_calls": calls,
         "streaming": True,
     }
+
+
+def _remote_dir():
+    return os.path.join(tempfile.gettempdir(), f"mirror-remote-{os.getuid()}")
+
+
+def read_remote_meta(sid):
+    """Return (stat, meta_dict) for an active remote transcript snapshot, or (None, None)."""
+    path = os.path.join(_remote_dir(), f"{sid}.jsonl")
+    try:
+        st = os.stat(path)
+        with open(path, encoding="utf-8") as f:
+            first = f.readline()
+    except OSError:
+        return None, None
+    if not first:
+        return None, None
+    try:
+        meta = json.loads(first)
+    except ValueError:
+        return None, None
+    if not isinstance(meta, dict) or meta.get("kind") != "meta" or not _pid_alive(meta.get("pid")):
+        return None, None
+    return st, meta
+
+
+def read_remote_entries(sid):
+    """Return (stat, meta_dict, records) for an active remote transcript snapshot."""
+    path = os.path.join(_remote_dir(), f"{sid}.jsonl")
+    try:
+        st = os.stat(path)
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None, None, []
+    if not lines:
+        return None, None, []
+    try:
+        meta = json.loads(lines[0])
+    except ValueError:
+        return None, None, []
+    if not isinstance(meta, dict) or meta.get("kind") != "meta" or not _pid_alive(meta.get("pid")):
+        return None, None, []
+    records = []
+    for line in lines[1:]:
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            records.append(rec)
+    return st, meta, records
 
 
 def _pb_varint(data, i):
@@ -104,7 +161,7 @@ def _text(raw):
 
 def decode_entry(blob):
     """Decode one AgentMessage blob into a renderable dict, or None."""
-    chat = context_window = task_result = None
+    chat = context_window = task_result = peer_message = None
     for field, wire, val in pb_fields(blob):
         if wire != 2:
             continue
@@ -114,6 +171,8 @@ def decode_entry(blob):
             task_result = val
         elif field == 11:  # AgentMessage.context_window
             context_window = val
+        elif field == 19:  # AgentMessage.peer_message
+            peer_message = val
 
     if context_window is not None:
         compaction = None
@@ -143,6 +202,20 @@ def decode_entry(blob):
                 content = _text(val)
         if content:
             return {"kind": "task_result", "name": tool_name, "content": content}
+        return None
+
+    if peer_message is not None:
+        sender = content = ""
+        for field, wire, val in pb_fields(peer_message):
+            if wire != 2:
+                continue
+            if field == 1:  # PeerMessageRecord.sender_session_id
+                sender = _text(val)
+            elif field == 2:  # PeerMessageRecord.content
+                content = _text(val)
+        if content:
+            prefix = f"[from {sender}]\n" if sender else ""
+            return {"kind": "user", "text": f"{prefix}{content}"}
         return None
 
     if chat is None:
@@ -245,94 +318,157 @@ def connect_ro():
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
 
 
-def cmd_resolve(cwd, sid=None):
-    conn = connect_ro()
-    if conn is None:
-        return 1
+def _resolve_remote_for_cwd(cwd):
+    rdir = _remote_dir()
     try:
-        if sid:
-            row = conn.execute(
-                "SELECT id, workspace, title, COALESCE(updated_at_seconds, created_at_seconds, 0)"
-                " FROM react_session WHERE id = ?",
-                (sid,),
-            ).fetchone()
-            guessed = False
-        else:
-            norm = os.path.realpath(cwd)
-            row = conn.execute(
-                "SELECT id, workspace, title, COALESCE(updated_at_seconds, created_at_seconds, 0)"
-                " FROM react_session"
-                " WHERE title != '' AND (workspace = ? OR workspace = ?)"
-                " ORDER BY COALESCE(updated_at_seconds, created_at_seconds, 0) DESC,"
-                "          COALESCE(updated_at_nanos, created_at_nanos, 0) DESC, id DESC"
-                " LIMIT 1",
-                (cwd, norm),
-            ).fetchone()
-            guessed = True
-    finally:
-        conn.close()
-    if not row:
-        return 1
-    print(json.dumps({
-        "id": row[0],
-        "cwd": row[1] or "",
-        "title": " ".join((row[2] or "").split()),
-        "updated_at": int(row[3] or 0),
-        "guessed": guessed,
-    }, ensure_ascii=False))
-    return 0
+        names = os.listdir(rdir)
+    except OSError:
+        return None
+    norm = os.path.realpath(cwd)
+    best = None
+    for name in names:
+        if not name.endswith(".jsonl") or name.startswith("."):
+            continue
+        sid = name[:-6]
+        _, meta = read_remote_meta(sid)
+        if not meta:
+            continue
+        mcwd = meta.get("cwd") or ""
+        if mcwd not in (cwd, norm) and os.path.realpath(mcwd) != norm:
+            continue
+        updated = int(meta.get("updated_at") or 0)
+        if best is None or updated > best[0]:
+            best = (updated, meta)
+    return best[1] if best else None
+
+
+def cmd_resolve(cwd, sid=None):
+    row = None
+    guessed = not bool(sid)
+    conn = connect_ro()
+    if conn is not None:
+        try:
+            if sid:
+                row = conn.execute(
+                    "SELECT id, workspace, title, COALESCE(updated_at_seconds, created_at_seconds, 0)"
+                    " FROM react_session WHERE id = ?",
+                    (sid,),
+                ).fetchone()
+            else:
+                norm = os.path.realpath(cwd)
+                row = conn.execute(
+                    "SELECT id, workspace, title, COALESCE(updated_at_seconds, created_at_seconds, 0)"
+                    " FROM react_session"
+                    " WHERE title != '' AND (workspace = ? OR workspace = ?)"
+                    " ORDER BY COALESCE(updated_at_seconds, created_at_seconds, 0) DESC,"
+                    "          COALESCE(updated_at_nanos, created_at_nanos, 0) DESC, id DESC"
+                    " LIMIT 1",
+                    (cwd, norm),
+                ).fetchone()
+        finally:
+            conn.close()
+    if row:
+        print(json.dumps({
+            "id": row[0],
+            "cwd": row[1] or "",
+            "title": " ".join((row[2] or "").split()),
+            "updated_at": int(row[3] or 0),
+            "guessed": guessed,
+        }, ensure_ascii=False))
+        return 0
+    meta = read_remote_meta(sid)[1] if sid else _resolve_remote_for_cwd(cwd)
+    if meta:
+        print(json.dumps({
+            "id": meta.get("id") or sid or "",
+            "cwd": meta.get("cwd") or "",
+            "title": " ".join(str(meta.get("title") or "").split()),
+            "updated_at": int(meta.get("updated_at") or 0),
+            "guessed": guessed,
+        }, ensure_ascii=False))
+        return 0
+    return 1
 
 
 def cmd_sig(sid):
+    count = max_seq = 0
     conn = connect_ro()
-    if conn is None:
-        return 0
-    try:
-        # Empty sessions have only the initial context_window entry (count <= 1).
-        row = conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM react_entry WHERE session_id = ?",
-            (sid,),
-        ).fetchone()
-    finally:
-        conn.close()
-    count, max_seq = (row[0], row[1]) if row else (0, 0)
+    if conn is not None:
+        try:
+            # Empty sessions have only the initial context_window entry (count <= 1).
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM react_entry WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+            if row:
+                count, max_seq = row[0], row[1]
+        finally:
+            conn.close()
     inflight_stat, _ = read_inflight(sid)
-    if count > 1 or inflight_stat is not None:
+    if count > 1:
         if inflight_stat is not None:
             print(f"{sid}:{count}:{max_seq}:{inflight_stat.st_mtime_ns}:{inflight_stat.st_size}")
         else:
             print(f"{sid}:{count}:{max_seq}")
+        return 0
+    remote_stat, meta = read_remote_meta(sid)
+    rcount = int(meta.get("count") or 0) if meta else 0
+    if remote_stat is not None and (rcount > 0 or inflight_stat is not None):
+        if inflight_stat is not None:
+            print(
+                f"{sid}:remote:{remote_stat.st_mtime_ns}:{remote_stat.st_size}"
+                f":{inflight_stat.st_mtime_ns}:{inflight_stat.st_size}"
+            )
+        else:
+            print(f"{sid}:remote:{remote_stat.st_mtime_ns}:{remote_stat.st_size}")
+        return 0
+    if inflight_stat is not None:
+        print(f"{sid}:0:0:{inflight_stat.st_mtime_ns}:{inflight_stat.st_size}")
     return 0
 
 
 def cmd_dump(sid, compact_windows=1):
+    wanted = max(0, int(compact_windows)) + 1
+    found_local = False
     conn = connect_ro()
-    if conn is None:
-        return 1
-    try:
-        wanted = max(0, int(compact_windows)) + 1
-        windows = [
-            r[0]
-            for r in conn.execute(
-                "SELECT sequence FROM react_entry"
-                " WHERE session_id = ? AND system_prompt_hash IS NOT NULL"
-                " ORDER BY sequence DESC LIMIT ?",
-                (sid, wanted),
-            ).fetchall()
-        ]
-        min_seq = min(windows) if len(windows) >= wanted else 0
-        for (blob,) in conn.execute(
-            "SELECT payload FROM react_entry WHERE session_id = ? AND sequence >= ? ORDER BY sequence ASC",
-            (sid, min_seq),
-        ):
-            try:
-                entry = decode_entry(blob)
-            except ValueError:
-                continue
-            if entry is not None:
-                print(json.dumps(entry, ensure_ascii=False))
-    finally:
-        conn.close()
+    if conn is not None:
+        try:
+            has_row = conn.execute(
+                "SELECT 1 FROM react_entry WHERE session_id = ? LIMIT 1",
+                (sid,),
+            ).fetchone()
+            if has_row is not None:
+                found_local = True
+                windows = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT sequence FROM react_entry"
+                        " WHERE session_id = ? AND system_prompt_hash IS NOT NULL"
+                        " ORDER BY sequence DESC LIMIT ?",
+                        (sid, wanted),
+                    ).fetchall()
+                ]
+                min_seq = min(windows) if len(windows) >= wanted else 0
+                for (blob,) in conn.execute(
+                    "SELECT payload FROM react_entry WHERE session_id = ? AND sequence >= ? ORDER BY sequence ASC",
+                    (sid, min_seq),
+                ):
+                    try:
+                        entry = decode_entry(blob)
+                    except ValueError:
+                        continue
+                    if entry is not None:
+                        print(json.dumps(entry, ensure_ascii=False))
+        finally:
+            conn.close()
+    if not found_local:
+        _, _, records = read_remote_entries(sid)
+        if records:
+            win_indices = [i for i, rec in enumerate(records) if rec.get("window")]
+            start = win_indices[-wanted] if len(win_indices) >= wanted else 0
+            for rec in records[start:]:
+                if rec.get("kind") == "window":
+                    continue
+                print(json.dumps(rec, ensure_ascii=False))
     _, inflight = read_inflight(sid)
     if inflight is not None:
         print(json.dumps(inflight, ensure_ascii=False))

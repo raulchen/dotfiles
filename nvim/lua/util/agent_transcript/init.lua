@@ -323,12 +323,16 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
       end)
     end
     -- A normal (non-terminal) buffer: no mode-propagation or cursor-snap to
-    -- fight. Just persist the cursor across close/reopen and refresh.
+    -- fight. Persist the cursor and whether it was at the bottom across
+    -- close/reopen and refresh.
     vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, {
       buffer = buf,
       callback = function()
         if vim.api.nvim_get_current_buf() == buf then
-          cache.cursor = vim.api.nvim_win_get_cursor(0)
+          local cur = vim.api.nvim_win_get_cursor(0)
+          local total = vim.api.nvim_buf_line_count(buf)
+          cache.cursor = cur
+          cache.at_bottom = cur[1] >= math.max(1, total - 1)
         end
       end,
     })
@@ -383,16 +387,29 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
 
   local function place_cursor(w)
     local total = vim.api.nvim_buf_line_count(cache.buf)
-    local lnum = cache.cursor and math.min(cache.cursor[1], total) or total
-    local col = cache.cursor and cache.cursor[2] or 0
     local h = vim.api.nvim_win_get_height(w)
-    vim.api.nvim_win_call(w, function()
-      pcall(vim.fn.winrestview, {
-        topline = math.max(1, lnum - math.floor(h / 2)),
-        lnum = lnum,
-        col = col,
-      })
-    end)
+    local at_bottom = cache.cursor == nil or cache.at_bottom ~= false
+    if at_bottom then
+      cache.cursor = { total, 0 }
+      cache.at_bottom = true
+      vim.api.nvim_win_call(w, function()
+        pcall(vim.fn.winrestview, {
+          topline = math.max(1, total - h + 1),
+          lnum = total,
+          col = 0,
+        })
+      end)
+    else
+      local lnum = math.min(cache.cursor[1], total)
+      local col = cache.cursor[2] or 0
+      vim.api.nvim_win_call(w, function()
+        pcall(vim.fn.winrestview, {
+          topline = math.max(1, lnum - math.floor(h / 2)),
+          lnum = lnum,
+          col = col,
+        })
+      end)
+    end
   end
   place_cursor(win)
 
@@ -485,7 +502,13 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
       vim.api.nvim_win_close(w, true)
       if terminal and terminal:is_open() and terminal:win_valid() then
         vim.api.nvim_set_current_win(terminal.win)
-        vim.schedule(vim.cmd.startinsert)
+        vim.schedule(function()
+          if terminal:win_valid() and terminal:buf_valid()
+              and vim.api.nvim_get_current_win() == terminal.win
+              and vim.api.nvim_win_get_buf(terminal.win) == terminal.buf then
+            vim.cmd.startinsert()
+          end
+        end)
       end
     end
   end
@@ -524,8 +547,12 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
     if is_float then
       vim.keymap.set("n", "q", function() close_float() end,
         { buffer = buf, desc = "Close transcript float" })
+      vim.keymap.set({ "n", "x" }, "<c-]><c-h>", function() close_float() end,
+        { buffer = buf, desc = "Close transcript float" })
     else
       pcall(vim.keymap.del, "n", "q", { buffer = buf })
+      pcall(vim.keymap.del, "n", "<c-]><c-h>", { buffer = buf })
+      pcall(vim.keymap.del, "x", "<c-]><c-h>", { buffer = buf })
     end
   end
 
@@ -547,6 +574,7 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
     local h = vim.api.nvim_win_get_height(w)
     if at_bottom then
       cache.cursor = { new_total, 0 }
+      cache.at_bottom = true
       vim.api.nvim_win_call(w, function()
         pcall(vim.fn.winrestview, {
           topline = math.max(1, new_total - h + 1),
@@ -557,6 +585,7 @@ local function open_terminal(terminal, term_cwd, agent, compact_windows, selecte
     else
       local lnum = math.min(view.lnum, new_total)
       cache.cursor = { lnum, view.col }
+      cache.at_bottom = false
       vim.api.nvim_win_call(w, function()
         pcall(vim.fn.winrestview, {
           topline = math.min(view.topline, new_total),

@@ -103,8 +103,6 @@ map('n', '<leader>wr', resize_mode, { desc = 'Window resize mode' })
 map('n', '<c-w>r', resize_mode, { desc = 'Window resize mode' })
 map('t', '<C-]>r', resize_mode, { desc = 'Window resize mode' })
 
-local zoom_steps = { 0.2, 0.8 }
-
 local zoom_axes = {
   -- `total` excludes the command line: it's not space a window can take.
   height = {
@@ -112,16 +110,18 @@ local zoom_axes = {
     current = vim.api.nvim_win_get_height,
     neighbours = { 'j', 'k' },
     resize = 'resize ',
+    steps = { 0.1, 0.9 },
   },
   width = {
     total = function() return vim.o.columns end,
     current = vim.api.nvim_win_get_width,
     neighbours = { 'h', 'l' },
     resize = 'vertical resize ',
+    steps = { 0.1, 0.9 },
   },
 }
 
---- Toggle the current window between the `zoom_steps` fractions of the editor on
+--- Toggle the current window between the `steps` fractions of the editor on
 --- one axis: each call grows it to the next step up, wrapping round at the top.
 --- A count picks a fraction directly instead -- 7 is 70%, 10 is the whole editor.
 ---@param axis 'height'|'width'
@@ -146,8 +146,8 @@ local function zoom(axis)
       -- which is the wrap-around. The slack absorbs a line or two of drift from
       -- statuslines and equalisation, so a window on a step doesn't re-pick it.
       local current = spec.current(0)
-      target = size_for(zoom_steps[1])
-      for _, fraction in ipairs(zoom_steps) do
+      target = size_for(spec.steps[1])
+      for _, fraction in ipairs(spec.steps) do
         local size = size_for(fraction)
         if size > current + 2 then
           target = size
@@ -160,12 +160,12 @@ local function zoom(axis)
   end
 end
 
-map('n', '<c-w>.', zoom('height'), { desc = 'Toggle window height (20/80%)' })
-map('n', '<c-w>,', zoom('width'), { desc = 'Toggle window width (20/80%)' })
-map('n', '<leader>w.', zoom('height'), { desc = 'Toggle window height (20/80%)' })
-map('n', '<leader>w,', zoom('width'), { desc = 'Toggle window width (20/80%)' })
-map('t', '<C-]>.', zoom('height'), { desc = 'Toggle window height (20/80%)' })
-map('t', '<C-]>,', zoom('width'), { desc = 'Toggle window width (20/80%)' })
+map('n', '<c-w>.', zoom('height'), { desc = 'Toggle window height (10/90%)' })
+map('n', '<c-w>,', zoom('width'), { desc = 'Toggle window width (10/90%)' })
+map('n', '<leader>w.', zoom('height'), { desc = 'Toggle window height (10/90%)' })
+map('n', '<leader>w,', zoom('width'), { desc = 'Toggle window width (10/90%)' })
+map('t', '<C-]>.', zoom('height'), { desc = 'Toggle window height (10/90%)' })
+map('t', '<C-]>,', zoom('width'), { desc = 'Toggle window width (10/90%)' })
 
 -- Cross-boundary navigation: vim splits + tmux panes.
 -- Falls back to tmux when there's no vim window in that direction, or when

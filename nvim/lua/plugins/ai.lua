@@ -91,7 +91,7 @@ local sidekick = {
         },
         split = {
           width = 0, -- 0 = default split width (right/left layout)
-          height = 0.8, -- 80% high for bottom/top layout
+          height = 0.9, -- 90% high for bottom/top layout
         },
         keys = {
           buffers = { "<c-]><c-b>", "buffers", mode = "nt", desc = "open buffer picker" },

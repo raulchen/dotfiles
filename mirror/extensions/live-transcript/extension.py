@@ -11,6 +11,7 @@ Consumed by libexec/agents/mirror-transcript for the Neovim transcript viewer.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 import dataclasses
 import json
 import os
@@ -230,6 +231,16 @@ def _encode_message(entry: agent_pb2.AgentMessage) -> dict[str, object] | None:
   return None
 
 
+def _is_child_session(entries: Sequence[agent_pb2.AgentMessage]) -> bool:
+  for entry in entries:
+    payload = entry.WhichOneof('payload')
+    if (
+      payload == 'chat' and entry.chat.WhichOneof('message') == 'user'
+    ) or payload == 'peer_message':
+      return entry.HasField('sender') and entry.sender.WhichOneof('via') == 'session'
+  return False
+
+
 def _write_remote(context: extension.Context, session_id: str) -> None:
   entries = context.transcript()
   records: list[dict[str, object]] = []
@@ -248,6 +259,7 @@ def _write_remote(context: extension.Context, session_id: str) -> None:
     'title': _remote_title(context, session_id, records),
     'updated_at': int(time.time()),
     'count': renderable,
+    'child': _is_child_session(entries),
   }
   lines = [json.dumps(meta, ensure_ascii=False)]
   lines.extend(json.dumps(rec, ensure_ascii=False) for rec in records)

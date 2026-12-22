@@ -61,6 +61,10 @@ current=$(tmux display-message -p -t "$pane" '#{@agent_state}:#{@agent_id}:#{@ag
 if [[ $state == clear ]]; then
   [[ $current == :: ]] && exit 0
 else
+  if [[ -z $session_id ]]; then
+    IFS=: read -r _ cur_id cur_kind <<< "$current"
+    [[ $cur_kind == "$kind" && -n $cur_id ]] && session_id=$cur_id
+  fi
   [[ $current == "$state:$session_id:$kind" ]] && exit 0
 fi
 

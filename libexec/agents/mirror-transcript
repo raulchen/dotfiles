@@ -318,6 +318,58 @@ def connect_ro():
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
 
 
+def _is_child_entry(blob):
+    """Return True if blob is a user/peer input sent by another session,
+    False if it is a human/other user/peer input, or None if not an input entry."""
+    chat = peer_message = sender = None
+    for field, wire, val in pb_fields(blob):
+        if wire != 2:
+            continue
+        if field == 4:  # AgentMessage.chat
+            chat = val
+        elif field == 17:  # AgentMessage.sender
+            sender = val
+        elif field == 19:  # AgentMessage.peer_message
+            peer_message = val
+    is_input = peer_message is not None
+    if not is_input and chat is not None:
+        for field, wire, _ in pb_fields(chat):
+            if field == 2 and wire == 2:  # ChatRecord.user
+                is_input = True
+                break
+    if not is_input:
+        return None
+    if sender is not None:
+        for field, wire, _ in pb_fields(sender):
+            if field == 4 and wire == 2:  # Sender.session
+                return True
+    return False
+
+
+def _is_child_session(conn, sid):
+    """Return True if sid was started by another session (e.g. spawn_agent)."""
+    try:
+        imp = conn.execute(
+            "SELECT source_parent_session_id FROM react_session_import WHERE session_id = ?",
+            (sid,),
+        ).fetchone()
+        if imp and imp[0]:
+            return True
+    except sqlite3.OperationalError:
+        pass
+    for (blob,) in conn.execute(
+        "SELECT payload FROM react_entry WHERE session_id = ? ORDER BY sequence ASC",
+        (sid,),
+    ):
+        try:
+            res = _is_child_entry(blob)
+        except ValueError:
+            continue
+        if res is not None:
+            return res
+    return False
+
+
 def _resolve_remote_for_cwd(cwd):
     rdir = _remote_dir()
     try:
@@ -326,6 +378,7 @@ def _resolve_remote_for_cwd(cwd):
         return None
     norm = os.path.realpath(cwd)
     best = None
+    fallback = None
     for name in names:
         if not name.endswith(".jsonl") or name.startswith("."):
             continue
@@ -337,9 +390,12 @@ def _resolve_remote_for_cwd(cwd):
         if mcwd not in (cwd, norm) and os.path.realpath(mcwd) != norm:
             continue
         updated = int(meta.get("updated_at") or 0)
-        if best is None or updated > best[0]:
+        if fallback is None or updated > fallback[0]:
+            fallback = (updated, meta)
+        if not meta.get("child") and (best is None or updated > best[0]):
             best = (updated, meta)
-    return best[1] if best else None
+    chosen = best or fallback
+    return chosen[1] if chosen else None
 
 
 def cmd_resolve(cwd, sid=None):
@@ -356,15 +412,20 @@ def cmd_resolve(cwd, sid=None):
                 ).fetchone()
             else:
                 norm = os.path.realpath(cwd)
-                row = conn.execute(
+                candidates = conn.execute(
                     "SELECT id, workspace, title, COALESCE(updated_at_seconds, created_at_seconds, 0)"
                     " FROM react_session"
                     " WHERE title != '' AND (workspace = ? OR workspace = ?)"
                     " ORDER BY COALESCE(updated_at_seconds, created_at_seconds, 0) DESC,"
-                    "          COALESCE(updated_at_nanos, created_at_nanos, 0) DESC, id DESC"
-                    " LIMIT 1",
+                    "          COALESCE(updated_at_nanos, created_at_nanos, 0) DESC, id DESC",
                     (cwd, norm),
-                ).fetchone()
+                ).fetchall()
+                for cand in candidates:
+                    if not _is_child_session(conn, cand[0]):
+                        row = cand
+                        break
+                if row is None and candidates:
+                    row = candidates[0]
         finally:
             conn.close()
     if row:

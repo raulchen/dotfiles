@@ -28,6 +28,8 @@ _SYNC_ACTIONS = (
   actions.ClearSecret,
   actions.OpenSelector,
   actions.SessionOpened,
+  actions.SessionCreated,
+  actions.SessionAttached,
   actions.ReplayFinished,
   actions.WorkerLoadingFinished,
   actions.WorkerReconnecting,
@@ -94,6 +96,7 @@ class AgentStatusExtension(extension.Extension[None, _Sync, None]):
   def __init__(self) -> None:
     self._script = _agent_status_path()
     self._workspaces: dict[str, _WorkspaceSnapshot] = {}
+    self._controller: object | None = None
     self._foreground_id: str | None = None
     self._last_sent: tuple[str, str] | None = None
     self._pending: tuple[str, str, bool] | None = None
@@ -107,6 +110,8 @@ class AgentStatusExtension(extension.Extension[None, _Sync, None]):
 
   @override
   async def on_foreground(self, context: extension.Context) -> None:
+    if context.workspace_controller is not None:
+      self._controller = context.workspace_controller
     key = self._workspace_key(context)
     self._foreground_id = key
     current = context.get_state()
@@ -118,6 +123,8 @@ class AgentStatusExtension(extension.Extension[None, _Sync, None]):
 
   @override
   async def on_background(self, context: extension.Context) -> None:
+    if context.workspace_controller is not None:
+      self._controller = context.workspace_controller
     key = self._workspace_key(context)
     if self._foreground_id == key:
       self._foreground_id = None
@@ -142,6 +149,7 @@ class AgentStatusExtension(extension.Extension[None, _Sync, None]):
         await self._flush_task
       self._flush_task = None
     self._workspaces.clear()
+    self._controller = None
     self._foreground_id = None
     self._last_sent = None
     await self._run_status('clear', '')
@@ -172,6 +180,8 @@ class AgentStatusExtension(extension.Extension[None, _Sync, None]):
   async def handle_effect(
     self, context: extension.Context, effect: _Sync
   ) -> None:
+    if context.workspace_controller is not None:
+      self._controller = context.workspace_controller
     key = self._workspace_key(context)
     current = context.get_state()
     if effect.quitting or current.lifecycle.quitting:
@@ -192,7 +202,18 @@ class AgentStatusExtension(extension.Extension[None, _Sync, None]):
 
   @staticmethod
   def _workspace_key(context: extension.Context) -> str:
-    return context.workspace.id or str(context.workspace.cwd)
+    # Remote workspaces pass workspace.id=None and share launch_workspace as
+    # cwd, so distinguish them by their per-workspace dispatch closure.
+    return context.workspace.id or f'host:{id(context.dispatch)}'
+
+  def _selected_session_id(self) -> str:
+    controller = self._controller
+    if controller is None:
+      return ''
+    selected = getattr(controller, 'selected', None)
+    agent = getattr(selected, 'agent', None)
+    sid = getattr(agent, 'conversation_id', None)
+    return sid if isinstance(sid, str) else ''
 
   def _aggregate(self) -> tuple[str, str] | None:
     if not self._workspaces:
@@ -203,7 +224,12 @@ class AgentStatusExtension(extension.Extension[None, _Sync, None]):
       if self._foreground_id is not None
       else None
     )
-    session_id = (fg.session_id if fg and fg.session_id else '') or best.session_id
+    if self._controller is not None:
+      # Never fall back to a background workspace's session_id (e.g. an adopted
+      # spawn_agent child tab) while the selected tab restarts or loads.
+      session_id = self._selected_session_id() or (fg.session_id if fg else '')
+    else:
+      session_id = (fg.session_id if fg and fg.session_id else '') or best.session_id
     return best.status, session_id
 
   def _schedule_publish(self, *, force: bool = False) -> None:

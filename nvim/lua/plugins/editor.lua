@@ -345,6 +345,10 @@ local function map_mini_files_keys(buf)
   end
   map("J", function() scroll_mini_files_preview("<C-d>") end, "Scroll preview down")
   map("K", function() scroll_mini_files_preview("<C-u>") end, "Scroll preview up")
+  -- Enter opens a file and closes the explorer; on a directory it steps in.
+  map("<CR>", function()
+    MiniFiles.go_in({ close_on_file = true })
+  end, "Open file and close")
   -- g-prefixed keys whose built-in meanings are of no use in a listing.
   map("go", mini_files_open_picked, "Open in picked window")
   map("gc", function() mini_files_cd("cd") end, ":cd to focused folder")

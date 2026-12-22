@@ -1,7 +1,6 @@
 """Vim NORMAL-mode scrolling and Emacs INSERT-mode editing for Mirror.
 
-Pairs with core/vim and close-workspace (which maps C-d to page_down in Vim
-NORMAL mode and closes the workspace in INSERT/Emacs mode).
+Pairs with core/vim.
 """
 
 from __future__ import annotations
@@ -38,6 +37,7 @@ type _EditOp = Literal[
   'line_end',
   'kill_to_start',
   'kill_to_end',
+  'delete_char',
   'char_right',
   'history_up',
   'history_down',
@@ -51,8 +51,9 @@ class _Edit(actions.ExtensionAction):
 
 @dataclasses.dataclass(frozen=True)
 class _ScrollOrEdit(actions.ExtensionAction):
-  scroll: actions.NavigateHistory
+  direction: Literal['up', 'down']
   edit: _EditOp
+  rows: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -94,10 +95,32 @@ def _apply_edit(op: _EditOp) -> None:
     deleted = buf.delete(count=after if after > 0 else 1)
     if deleted:
       app.clipboard.set_data(ClipboardData(deleted))
+  elif op == 'delete_char':
+    buf.delete(count=1)
   elif op == 'history_up':
     buf.auto_up(count=1)
   elif op == 'history_down':
     buf.auto_down(count=1)
+
+
+def _half_page_rows() -> int:
+  app = application.get_app_or_none()
+  if app is None:
+    return 12
+  rendered = getattr(getattr(app, 'renderer', None), 'last_rendered_screen', None)
+  positions = getattr(rendered, 'visible_windows_to_write_positions', None)
+  if positions:
+    for window, pos in positions.items():
+      if (
+        hasattr(window, 'view')
+        and hasattr(window, 'publish')
+        and not getattr(window, 'closed', False)
+      ):
+        height = getattr(pos, 'height', 0)
+        if height > 0:
+          return max(1, height // 2)
+  rows = app.output.get_size().rows
+  return max(1, max(2, rows - 6) // 2)
 
 
 def _menu_active(current: state.State) -> bool:
@@ -123,10 +146,18 @@ class VimKeysExtension(extension.Extension[None, _Effect, None]):
     return (
       # NORMAL-mode scrolling + INSERT-mode Emacs equivalents.
       keymap.Binding(
+        ('c-d',),
+        actions.RoutedExtensionAction(
+          self.id(),
+          _ScrollOrEdit('down', 'delete_char'),
+        ),
+        filter=filters.vi_mode,
+      ),
+      keymap.Binding(
         ('c-u',),
         actions.RoutedExtensionAction(
           self.id(),
-          _ScrollOrEdit(actions.NavigateHistory('page_up'), 'kill_to_start'),
+          _ScrollOrEdit('up', 'kill_to_start'),
         ),
         filter=filters.vi_mode,
       ),
@@ -134,7 +165,7 @@ class VimKeysExtension(extension.Extension[None, _Effect, None]):
         ('c-e',),
         actions.RoutedExtensionAction(
           self.id(),
-          _ScrollOrEdit(actions.NavigateHistory('down', rows=5), 'line_end'),
+          _ScrollOrEdit('down', 'line_end', rows=5),
         ),
         filter=filters.vi_mode,
       ),
@@ -219,7 +250,12 @@ class VimKeysExtension(extension.Extension[None, _Effect, None]):
     inner = action.action
     if isinstance(inner, _ScrollOrEdit):
       if filters.vi_navigation_mode():
-        return None, (effects.NavigateHistory(inner.scroll),)
+        rows = inner.rows if inner.rows is not None else _half_page_rows()
+        return None, (
+          effects.NavigateHistory(
+            actions.NavigateHistory(inner.direction, rows=rows)
+          ),
+        )
       if filters.vi_insert_mode():
         return None, (self.effect(_Edit(inner.edit)),)
       return None, ()

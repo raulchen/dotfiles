@@ -1,4 +1,4 @@
-"""Bind Ctrl-D to close the current workspace (with confirmation), quitting if last."""
+"""Bind Ctrl-X Ctrl-D to close the current workspace (with confirmation), quitting if last."""
 
 from __future__ import annotations
 
@@ -6,8 +6,6 @@ import asyncio
 import dataclasses
 from collections.abc import Sequence
 from typing import override
-
-from prompt_toolkit import filters
 
 from mirror.cli import (
   actions,
@@ -30,7 +28,7 @@ class CloseOrQuit(actions.ExtensionAction):
 
 
 class CloseWorkspaceExtension(extension.Extension[None, CloseOrQuit, None]):
-  """Make Ctrl-D close the active workspace and exit when it is the last one."""
+  """Make Ctrl-X Ctrl-D close the active workspace and exit when it is the last one."""
 
   def __init__(self) -> None:
     self._closing: set[asyncio.Task[None]] = set()
@@ -44,7 +42,7 @@ class CloseWorkspaceExtension(extension.Extension[None, CloseOrQuit, None]):
   def keybindings(self) -> Sequence[keymap.Binding]:
     return (
       keymap.Binding(
-        ('c-d',),
+        ('c-x', 'c-d'),
         actions.RoutedExtensionAction(self.id(), CloseOrQuit()),
       ),
     )
@@ -65,13 +63,8 @@ class CloseWorkspaceExtension(extension.Extension[None, CloseOrQuit, None]):
       return None, ()
     if global_state.session.read_only:
       return None, (effects.CloseInspection(),)
-    if not action.action.confirmed:
-      if filters.vi_navigation_mode():
-        return None, (
-          effects.NavigateHistory(actions.NavigateHistory('page_down')),
-        )
-      if global_state.selector.active:
-        return None, ()
+    if not action.action.confirmed and global_state.selector.active:
+      return None, ()
     return None, (self.effect(action.action),)
 
   @override
